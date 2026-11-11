@@ -25,6 +25,8 @@ export interface PullRequestDocument extends Document {
   deletions: number;
   /** Dedupes AI reviews per head; also detects stale-SHA before remediation. */
   headSha?: string | null;
+  /** Head SHA the last AI review was enqueued for (pr-review dedupe — M3). */
+  lastReviewedHeadSha?: string | null;
   checkStatus: CheckStatus;
   firstSeenAt: Date;
   lastSeenAt: Date;
@@ -53,6 +55,7 @@ const pullRequestSchema: Schema<PullRequestDocument> = new mongoose.Schema(
     additions: { type: Number, default: 0 },
     deletions: { type: Number, default: 0 },
     headSha: { type: String, default: null },
+    lastReviewedHeadSha: { type: String, default: null },
     checkStatus: { type: String, enum: ["none", "pending", "passing", "failing"], default: "none" },
     firstSeenAt: { type: Date, default: Date.now },
     lastSeenAt: { type: Date, default: Date.now },

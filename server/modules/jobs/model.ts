@@ -2,9 +2,9 @@ import mongoose, { type Document, type Model, type Schema, type Types } from "mo
 
 /** Pipeline stages the plan crystalized: queued → fetching → analyzing → verifying → posting → done/failed. */
 export type JobState = "queued" | "running" | "done" | "failed";
-export type JobStage = "queued" | "fetching" | "analyzing" | "verifying" | "posting";
+export type JobStage = "queued" | "fetching" | "analyzing" | "verifying" | "posting" | "processing" | "syncing";
 
-export type JobType = "repo-audit" | "pr-review" | "report-insights";
+export type JobType = "repo-audit" | "pr-review" | "report-insights" | "webhook-process" | "webhook-reconcile";
 
 /**
  * Mongo-backed durable job (queue swaps to BullMQ behind the same interface
@@ -38,7 +38,7 @@ export interface JobDocument extends Document<Types.ObjectId> {
 
 const jobSchema: Schema<JobDocument> = new mongoose.Schema(
   {
-    type: { type: String, required: true, enum: ["repo-audit", "pr-review", "report-insights"] },
+    type: { type: String, required: true, enum: ["repo-audit", "pr-review", "report-insights", "webhook-process", "webhook-reconcile"] },
     userId: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
     state: { type: String, default: "queued" },
     stage: { type: String, default: "queued" },

@@ -22,6 +22,8 @@ interface RequestOpts {
   /** Override the Accept header (e.g. `application/vnd.github.v3.diff`). */
   accept?: string;
   timeoutMs?: number;
+  /** "token" (default) for OAuth/personal tokens; "bearer" for GitHub App JWTs. */
+  authScheme?: "token" | "bearer";
 }
 
 function isRetriable(status: number): boolean {
@@ -43,7 +45,7 @@ export class GitHubClient {
   constructor(private readonly token: GitHubToken) {}
 
   async request<T = unknown>(path: string, opts: RequestOpts = {}): Promise<T> {
-    const { method = "GET", body, raw = false, accept, timeoutMs = DEFAULT_TIMEOUT_MS } = opts;
+    const { method = "GET", body, raw = false, accept, timeoutMs = DEFAULT_TIMEOUT_MS, authScheme = "token" } = opts;
 
     let lastError: Error | null = null;
 
@@ -53,7 +55,7 @@ export class GitHubClient {
         const res = await fetch(url, {
           method,
           headers: {
-            Authorization: `token ${this.token}`,
+            Authorization: `${authScheme === "bearer" ? "Bearer" : "token"} ${this.token}`,
             Accept: raw ? "application/vnd.github.v3.raw" : accept ?? "application/vnd.github.v3+json",
             "Content-Type": "application/json",
             "User-Agent": USER_AGENT,

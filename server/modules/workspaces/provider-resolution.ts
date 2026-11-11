@@ -4,20 +4,34 @@ import { logger } from "../../config/logger";
 import { ProviderConnection } from "../../models/ProviderConnection";
 import { User } from "../../models/User";
 import { Workspace } from "../../models/Workspace";
-import { providerFromConnection, providerFromToken } from "../../integrations/source-control/provider-factory";
+import {
+  providerFromConnection, providerFromInstallation, providerFromToken,
+} from "../../integrations/source-control/provider-factory";
 import type { ProviderName, SourceControlProvider } from "../../integrations/source-control/types";
 
 /**
  * Credential-sourcing policy (provider-abstraction.md §2/§5): resolve the
- * workspace's connected provider, or — for the legacy user-scoped routes during
- * the M2 transition — the user's personal-workspace connection. Handlers never
- * build clients from request tokens.
+ * workspace's connected provider — GitHub App installation first (M3), then
+ * the OAuth-user connection, then (legacy transition only) the user's token.
+ * Handlers never build clients from request tokens.
  */
 
 export async function providerForWorkspace(
   workspaceId: string,
   provider: ProviderName = "github",
 ): Promise<SourceControlProvider> {
+  if (provider === "github") {
+    const appConnection = await ProviderConnection.findOne({
+      workspaceId,
+      provider,
+      kind: "github-app",
+      status: "connected",
+    });
+    if (appConnection) {
+      return providerFromInstallation(appConnection.providerAccountId);
+    }
+  }
+
   const connection = await ProviderConnection.findOne({
     workspaceId,
     provider,

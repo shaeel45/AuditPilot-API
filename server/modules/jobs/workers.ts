@@ -3,12 +3,20 @@ import { runRepoAudit } from "../audits/service";
 import { reviewPullRequest } from "../reviews/service";
 import { generateInsightsReport } from "../reports/service";
 import { githubClientFromToken } from "../../integrations/github/client";
-import { providerForUser } from "../workspaces/provider-resolution";
+import { providerForUser, providerForWorkspace } from "../workspaces/provider-resolution";
+import { syncRepositoryRecord, syncRepositoryPullRequests } from "../workspaces/sync";
+import {
+  processWebhookEvent,
+  markWebhookFailed,
+} from "../webhooks/processor";
+import { WebhookEvent } from "../../models/WebhookEvent";
+import { ProviderConnection } from "../../models/ProviderConnection";
+import { Repository } from "../../models/Repository";
 import { AppError } from "../../middleware/errorHandler";
 import { logger } from "../../config/logger";
 import { release, type UsageAction } from "../usage/service";
-import { mongoQueue, type JobQueueAdapter } from "./queue";
-import type { JobDocument, JobType } from "./model";
+import { enqueue, mongoQueue, type JobQueueAdapter } from "./queue";
+import { Job, type JobDocument, type JobType } from "./model";
 
 /**
  * Background workers for the Mongo-backed queue.
@@ -60,6 +68,8 @@ const USAGE_ACTION_BY_JOB: Record<JobType, UsageAction | null> = {
   "repo-audit": "audit",
   "pr-review": "pr-review",
   "report-insights": null,
+  "webhook-process": null,
+  "webhook-reconcile": null,
 };
 
 // NOTE: usage is RESERVED at route/enqueue time (server/modules/usage) — the
@@ -127,6 +137,41 @@ const HANDLERS: Record<JobType, Handler> = {
       riskScore: report.riskScore ?? null,
     };
   },
+
+  "webhook-process": async (job, deps) => {
+    const { eventId } = payloadAs<{ eventId?: string }>(job.payload);
+    if (!eventId) {
+      throw AppError.badRequest("webhook-process job missing eventId payload");
+    }
+    await deps.queue.setProgress(job._id, {
+      stage: "processing",
+      percent: 30,
+      message: "Applying webhook event…",
+    });
+    return processWebhookEvent(eventId);
+  },
+
+  "webhook-reconcile": async (job, deps) => {
+    const { workspaceId, repositoryId } = payloadAs<{ workspaceId?: string; repositoryId?: string }>(job.payload);
+    if (!workspaceId || !repositoryId) {
+      throw AppError.badRequest("webhook-reconcile job missing workspaceId/repositoryId payload");
+    }
+    await deps.queue.setProgress(job._id, {
+      stage: "syncing",
+      percent: 30,
+      message: "Reconciling repository mirror…",
+    });
+    // Missed-webhook healing (target-architecture §4): the full provider
+    // sync heals drift regardless of what was missed.
+    const repository = await Repository.findById(repositoryId);
+    if (!repository || repository.syncState === "removed") {
+      return { skipped: true, reason: "repository-missing-or-removed" };
+    }
+    const provider = await providerForWorkspace(workspaceId, repository.provider);
+    const updated = await syncRepositoryRecord(repository, provider);
+    const { synced } = await syncRepositoryPullRequests(updated, provider);
+    return { repositoryId, synced };
+  },
 };
 
 let workerRunning = false;
@@ -143,6 +188,7 @@ export function startWorkers(deps: WorkerDeps = { queue: mongoQueue }) {
   workerRunning = true;
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let reconcileTimer: ReturnType<typeof setInterval> | null = null;
 
   const tick = async (): Promise<void> => {
     if (stopped) return;
@@ -168,13 +214,30 @@ export function startWorkers(deps: WorkerDeps = { queue: mongoQueue }) {
     timer = setTimeout(() => void tick(), POLL_MS);
   };
 
+  const reconcileLoop = async (): Promise<void> => {
+    if (stopped) return;
+    try {
+      await runReconciliationOnce();
+    } catch (err) {
+      logger.error(
+        { err: err instanceof Error ? err.message : String(err) },
+        "reconciliation pass error",
+      );
+    }
+  };
+
   void tick();
+  // Reconciliation runs alongside the poll loop — first pass after a short
+  // settle delay, then every RECONCILE_MS.
+  setTimeout(() => void reconcileLoop(), 30 * 1000);
+  reconcileTimer = setInterval(() => void reconcileLoop(), RECONCILE_MS);
   logger.info("job workers started");
 
   return {
     stop() {
       stopped = true;
       if (timer) clearTimeout(timer);
+      if (reconcileTimer) clearInterval(reconcileTimer);
       workerRunning = false;
       logger.info("job workers stopped");
     },
@@ -201,11 +264,94 @@ async function processJob(job: ClaimableJob, deps: WorkerDeps): Promise<void> {
       if (action) {
         await release(job.userId, action);
       }
+      // Mirror the permanent failure onto the webhook ledger row.
+      if (job.type === "webhook-process") {
+        const eventId = payloadAs<{ eventId?: string }>(job.payload).eventId;
+        if (eventId) await markWebhookFailed(eventId, message);
+      }
     } else {
       logger.warn(
         { jobId: String(job._id), type: job.type, err: message, attempt: job.attempts, retryAt: updated?.runAt },
         "job failed — requeued with backoff",
       );
+      // Keep the ledger honest between retries.
+      if (job.type === "webhook-process") {
+        const eventId = payloadAs<{ eventId?: string }>(job.payload).eventId;
+        if (eventId) await markWebhookFailed(eventId, message);
+      }
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Missed-webhook reconciliation (M3, target-architecture §4)
+// ---------------------------------------------------------------------------
+
+const RECONCILE_MS = 15 * 60 * 1000;
+/** Repos untouched for this long are considered missed by webhooks. */
+const STALE_REPO_MS = 30 * 60 * 1000;
+/** Ledger rows stuck in processing past this are marked dead. */
+const STUCK_LEDGER_MS = 60 * 60 * 1000;
+
+/**
+ * One reconciliation pass — exported for tests. Enqueues webhook-reconcile
+ * jobs for stale mirrors of workspaces connected through the GitHub App and
+ * reaps ledger rows stuck in `processing`.
+ */
+export async function runReconciliationOnce(): Promise<{ enqueued: number; reaped: number }> {
+  // 1. Workspace ids with an active GitHub App installation.
+  const appConnections = await ProviderConnection.find({
+    provider: "github",
+    kind: "github-app",
+    status: "connected",
+  })
+    .select("workspaceId")
+    .lean() as unknown as Array<{ workspaceId: unknown }>;
+  const workspaceIds = Array.from(new Set(appConnections.map(c => String(c.workspaceId))));
+
+  // 2. Stale mirrors in those workspaces.
+  const cutoff = new Date(Date.now() - STALE_REPO_MS);
+  let enqueued = 0;
+  for (const wsId of workspaceIds) {
+    const staleRepos = await Repository.find({
+      workspaceId: wsId,
+      syncState: { $ne: "removed" },
+      $or: [{ lastSyncedAt: null }, { lastSyncedAt: { $lt: cutoff } }],
+    })
+      .select("_id")
+      .lean() as unknown as Array<{ _id: unknown }>;
+
+    for (const repo of staleRepos) {
+      // Dedupe: a queued/running reconcile for the same repository wins.
+      const inFlight = await Job.findOne({
+        type: "webhook-reconcile",
+        state: { $in: ["queued", "running"] },
+        "payload.repositoryId": String(repo._id),
+      }).lean();
+      if (inFlight) continue;
+
+      try {
+        await enqueue({
+          type: "webhook-reconcile",
+          userId: "000000000000000000000000",
+          payload: { workspaceId: wsId, repositoryId: String(repo._id) },
+        });
+        enqueued++;
+      } catch (err) {
+        logger.error({ err, workspaceId: wsId, repositoryId: String(repo._id) }, "reconciliation enqueue failed");
+      }
+    }
+  }
+
+  // 3. Ledger hygiene: rows stuck in `processing` (worker died mid-run) go dead.
+  const stuck = await WebhookEvent.updateMany(
+    { status: "processing", receivedAt: { $lt: new Date(Date.now() - STUCK_LEDGER_MS) } },
+    { $set: { status: "dead", lastError: { message: "reconciliation reaped stuck processing row" } } },
+  );
+  const reaped = stuck.modifiedCount ?? 0;
+
+  if (enqueued > 0 || reaped > 0) {
+    logger.info({ enqueued, reaped }, "webhook reconciliation pass");
+  }
+  return { enqueued, reaped };
 }

@@ -2,6 +2,7 @@ import { AppError } from "../../middleware/errorHandler";
 import { decryptSecret } from "../../lib/crypto";
 import type { ProviderConnectionDocument } from "../../models/ProviderConnection";
 import { GitHubClient } from "../github/client";
+import { installationTransport } from "./github/installations";
 import { GitHubProvider, type ScmTransport } from "./github/provider";
 import type { CapabilityKey, ProviderName, SourceControlProvider } from "./types";
 
@@ -57,6 +58,15 @@ export function providerFromConnection(connection: ProviderConnectionDocument): 
   }
   const { token } = parseConnectionCredentials(connection.provider, connection.credentialsEncrypted);
   return providerFromToken(connection.provider, token);
+}
+
+/**
+ * GitHub App installation provider (M3): the transport mints + caches
+ * short-lived installation tokens from the app JWT — no stored user token.
+ */
+export function providerFromInstallation(installationId: string): SourceControlProvider {
+  if (!installationId) throw AppError.badRequest("installation id is required");
+  return new GitHubProvider(installationTransport(installationId));
 }
 
 /** Capability gate helper for business logic. */

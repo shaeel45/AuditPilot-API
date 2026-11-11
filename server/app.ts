@@ -15,6 +15,7 @@ import { billingRouter } from "./modules/billing/routes";
 import { jobsRouter } from "./modules/jobs/routes";
 import { prManagerRouter } from "./modules/pr-manager/routes";
 import { workspacesRouter } from "./modules/workspaces/routes";
+import { webhooksRouter } from "./modules/webhooks/routes";
 import { logger } from "./config/logger";
 
 declare module "http" {
@@ -86,6 +87,7 @@ export function createApp(): express.Express {
   app.use("/api", jobsRouter);
   app.use("/api", prManagerRouter);
   app.use("/api", workspacesRouter);
+  app.use("/api", webhooksRouter);
 
   logger.debug("app assembled");
 
