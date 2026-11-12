@@ -8,6 +8,7 @@ import { Repository, type RepositoryDocument } from "../../models/Repository";
 import { PullRequest, type PullRequestState } from "../../models/PullRequest";
 import { paramOf } from "../../lib/params";
 import { type WorkspaceRole } from "../../models/WorkspaceMember";
+import type { ScmRepository } from "../../integrations/source-control/types";
 import { providerForWorkspace } from "./provider-resolution";
 import { syncRepositoryRecord, syncRepositoryPullRequests } from "./sync";
 
@@ -299,6 +300,40 @@ workspacesRouter.get(
         defaultBranch: r.defaultBranch,
         syncState: r.syncState,
         lastSyncedAt: r.lastSyncedAt,
+      })),
+    });
+  },
+);
+
+/**
+ * Provider repo listing for the register dialog (M5): live repos visible to
+ * the workspace's connected provider account. Generic across providers —
+ * the dialog passes ?provider=github|bitbucket.
+ */
+workspacesRouter.get(
+  "/workspaces/:workspaceId/provider-repos",
+  requireAuth,
+  resolveWorkspaceMember,
+  async (req: Request, res: Response) => {
+    const provider = String(req.query.provider ?? "github");
+    if (provider !== "github" && provider !== "bitbucket") {
+      throw AppError.badRequest("provider must be github or bitbucket");
+    }
+    const providerInstance = await providerForWorkspace(wsId(req), provider);
+    const repos: ScmRepository[] = [];
+    for await (const r of providerInstance.listRepositories()) repos.push(r);
+    return res.json({
+      provider,
+      repositories: repos.map(r => ({
+        provider,
+        providerExternalId: r.providerExternalId,
+        owner: r.ownerAccount,
+        fullName: r.fullName,
+        name: r.name,
+        description: r.description,
+        visibility: r.visibility,
+        archived: r.archived,
+        defaultBranch: r.defaultBranch,
       })),
     });
   },

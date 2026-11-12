@@ -4,6 +4,7 @@ import { reviewPullRequest } from "../reviews/service";
 import { generateInsightsReport } from "../reports/service";
 import { githubClientFromToken } from "../../integrations/github/client";
 import { providerForUser, providerForWorkspace } from "../workspaces/provider-resolution";
+import type { SourceControlProvider } from "../../integrations/source-control/types";
 import { syncRepositoryRecord, syncRepositoryPullRequests } from "../workspaces/sync";
 import {
   processWebhookEvent,
@@ -106,20 +107,37 @@ const HANDLERS: Record<JobType, Handler> = {
   },
 
   "pr-review": async (job, deps) => {
-    const { owner, repo, number } = payloadAs<{ owner: string; repo: string; number: string }>(job.payload);
+    const { owner, repo, number, workspaceId, provider } = payloadAs<{
+      owner: string; repo: string; number: string; workspaceId?: string; provider?: string;
+    }>(job.payload);
     const userId = String(job.userId);
     await deps.queue.setProgress(job._id, {
       stage: "analyzing",
       percent: 40,
       message: `Reviewing changes for PR #${number}…`,
     });
-    const provider = await providerForUser(userId);
+    // Provider-aware credential sourcing (M5): webhook-triggered jobs carry
+    // the workspace so the workspace connection is used. Legacy jobs (M2-era
+    // manual trigger, or workspaces still on user tokens) keep the
+    // user-token fallback.
+    let resolvedProvider: SourceControlProvider;
+    if (provider === "bitbucket") {
+      resolvedProvider = await providerForWorkspace(workspaceId ?? "", "bitbucket");
+    } else if (workspaceId) {
+      try {
+        resolvedProvider = await providerForWorkspace(workspaceId, "github");
+      } catch {
+        resolvedProvider = await providerForUser(userId);
+      }
+    } else {
+      resolvedProvider = await providerForUser(userId);
+    }
 
     const issues = await reviewPullRequest({
       owner,
       repo,
       number: Number(number),
-      provider,
+      provider: resolvedProvider,
       userId,
       jobId: String(job._id),
     });
@@ -302,11 +320,11 @@ const STUCK_LEDGER_MS = 60 * 60 * 1000;
 
 /**
  * One reconciliation pass — exported for tests. Enqueues webhook-reconcile
- * jobs for stale mirrors of workspaces connected through the GitHub App and
- * reaps ledger rows stuck in `processing`.
+ * jobs for stale mirrors of workspaces connected through the GitHub App or a
+ * Bitbucket connection (M5) and reaps ledger rows stuck in `processing`.
  */
 export async function runReconciliationOnce(): Promise<{ enqueued: number; reaped: number }> {
-  // 1. Workspace ids with an active GitHub App installation.
+  // 1. Workspace ids with an active provider connection (App install or Bitbucket).
   const appConnections = await ProviderConnection.find({
     provider: "github",
     kind: "github-app",
@@ -314,7 +332,16 @@ export async function runReconciliationOnce(): Promise<{ enqueued: number; reape
   })
     .select("workspaceId")
     .lean() as unknown as Array<{ workspaceId: unknown }>;
-  const workspaceIds = Array.from(new Set(appConnections.map(c => String(c.workspaceId))));
+  const bbConnections = await ProviderConnection.find({
+    provider: "bitbucket",
+    status: "connected",
+  })
+    .select("workspaceId")
+    .lean() as unknown as Array<{ workspaceId: unknown }>;
+  const workspaceIds = Array.from(new Set([
+    ...appConnections.map(c => String(c.workspaceId)),
+    ...bbConnections.map(c => String(c.workspaceId)),
+  ]));
 
   // 2. Stale mirrors in those workspaces.
   const cutoff = new Date(Date.now() - STALE_REPO_MS);

@@ -22,13 +22,20 @@ export const GITHUB_CAPABILITIES: ReadonlySet<CapabilityKey> = new Set<Capabilit
   "repos.listPaginated",
 ]);
 
-/** Bitbucket Cloud adapter lands in M5 — capabilities finalized then. */
+/**
+ * Bitbucket Cloud (M5, provider-abstraction.md §6). Finalized:
+ * - draft PRs don't exist on Bitbucket Cloud → `pullRequests.draft` absent,
+ *   adapters map draft state to `false` and drop the filter/field;
+ * - `checks.status` uses the commit statuses (build) endpoint
+ *   `/2.0/repositories/{w}/{r}/commit/{sha}/statuses`.
+ */
 export const BITBUCKET_CAPABILITIES: ReadonlySet<CapabilityKey> = new Set<CapabilityKey>([
   "listPullRequests.allAuthors",
   "listPullRequests.stateMerged",
   "pullRequests.comments",
   "pullRequests.reviews",
   "pullRequests.merge",
+  "checks.status",
   "webhooks",
   "diff.unified",
   "fileContent.rawAtRef",

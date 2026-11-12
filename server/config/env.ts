@@ -61,6 +61,12 @@ const envSchema = z.object({
 
   GITHUB_AUTH_MODE: z.enum(["oauth", "app"]).default("oauth"),
 
+  // Bitbucket Cloud (M5) — OAuth consumer with refresh tokens
+  BITBUCKET_CLIENT_ID: pre(z.string().min(1).optional()),
+  BITBUCKET_CLIENT_SECRET: pre(z.string().min(1).optional()),
+  BITBUCKET_REDIRECT_URI: pre(z.string().url().optional()),
+  BITBUCKET_WEBHOOK_SECRET: pre(z.string().min(1).optional()),
+
   // Stripe
   STRIPE_SECRET_KEY: pre(z.string().min(1).optional()),
   STRIPE_WEBHOOK_SECRET: pre(z.string().min(1).optional()),

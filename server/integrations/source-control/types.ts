@@ -152,7 +152,6 @@ export interface ListPullRequestsFilter {
 export interface SourceControlProvider {
   readonly name: ProviderName;
   readonly capabilities: ReadonlySet<CapabilityKey>;
-
   // Account/connection
   listAccounts(): Promise<{ id: string; login: string; type: string }[]>;
 
@@ -218,4 +217,19 @@ export interface SourceControlProvider {
 
   // Webhooks (M3/M5)
   registerWebhook(owner: string, repo: string, events: string[], url: string, secret: string): Promise<{ id: string }>;
+}
+
+/**
+ * Minimal structural transport shared by every provider adapter (M5: lifted
+ * from the GitHub adapter so both adapters satisfy one contract). Concrete
+ * clients (GitHubClient, BitbucketClient) implement it; tests inject fakes.
+ * `raw` returns plain text (binary-safe file content / diffs).
+ */
+export interface ScmTransport {
+  get<T = unknown>(path: string, opts?: { raw?: boolean; accept?: string }): Promise<T>;
+  post<T = unknown>(path: string, body: unknown): Promise<T>;
+  put<T = unknown>(path: string, body?: unknown): Promise<T>;
+  patch<T = string>(path: string, body: unknown): Promise<T>;
+  del<T = unknown>(path: string): Promise<T>;
+  raw(path: string): Promise<string>;
 }

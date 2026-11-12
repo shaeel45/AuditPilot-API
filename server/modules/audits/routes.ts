@@ -6,6 +6,7 @@ import { recordAuditLog } from "../../middleware/auditLog";
 import { githubClientFromToken, GitHubApiError } from "../../integrations/github/client";
 import { logger } from "../../config/logger";
 import { Audit, type AuditDocument } from "../../models/Audit";
+import { Repository } from "../../models/Repository";
 import { reserve, release, limitReachedError } from "../usage/service";
 import { enqueue } from "../jobs/queue";
 import {
@@ -59,6 +60,24 @@ auditsRouter.post("/repos/:owner/:repo/audit", requireAuth, async (req: Request,
   const repo = String(req.params.repo);
   const { branch: requestedBranch } = (req.body ?? {}) as { branch?: string };
   const user = req.user!;
+
+  // Truthful gate (M5): deep audits run with the caller's GitHub identity.
+  // A (owner, name) mirror that only exists as a Bitbucket repo can't be
+  // served by this identity — say so instead of 404-fumbling downstream.
+  const bbMirror = await Repository.findOne({
+    provider: "bitbucket",
+    "ownerLabels.account": owner,
+    name: repo,
+    syncState: { $ne: "removed" },
+  })
+    .select("_id")
+    .lean();
+  if (bbMirror) {
+    return res.status(400).json({
+      message:
+        "Deep audits currently run with your GitHub identity — Bitbucket audit runs arrive with the staged audit engine (M6).",
+    });
+  }
 
   // Usage reservation (atomic conditional $inc — racing requests can never
   // over-consume the plan's monthly slot). The worker REFUNDS it if the job

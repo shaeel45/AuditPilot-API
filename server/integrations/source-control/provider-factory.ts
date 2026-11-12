@@ -3,8 +3,12 @@ import { decryptSecret } from "../../lib/crypto";
 import type { ProviderConnectionDocument } from "../../models/ProviderConnection";
 import { GitHubClient } from "../github/client";
 import { installationTransport } from "./github/installations";
-import { GitHubProvider, type ScmTransport } from "./github/provider";
-import type { CapabilityKey, ProviderName, SourceControlProvider } from "./types";
+import { GitHubProvider } from "./github/provider";
+import { BitbucketClient } from "./bitbucket/client";
+import { BitbucketProvider } from "./bitbucket/provider";
+import type {
+  CapabilityKey, ProviderName, ScmTransport, SourceControlProvider,
+} from "./types";
 
 /**
  * Resolves a ready SourceControlProvider from a connection or explicit token.
@@ -19,8 +23,7 @@ export function providerFromTransport(provider: ProviderName, transport: ScmTran
     case "github":
       return new GitHubProvider(transport);
     case "bitbucket":
-      // M5: BitbucketProvider lands with its OAuth refresh logic.
-      throw AppError.badRequest("Bitbucket support is not available yet (planned for a later milestone)");
+      return new BitbucketProvider(transport);
   }
 }
 
@@ -30,12 +33,14 @@ export function providerFromToken(provider: ProviderName, token: string): Source
     case "github":
       return new GitHubProvider(new GitHubClient(token));
     case "bitbucket":
-      throw AppError.badRequest("Bitbucket support is not available yet (planned for a later milestone)");
+      return new BitbucketProvider(new BitbucketClient(token));
   }
 }
 
 export interface ConnectionCredentials {
   token: string;
+  /** Bitbucket OAuth refresh token (M5 transparent refresh). */
+  refreshToken?: string;
 }
 
 export function parseConnectionCredentials(providerName: string, credentialsEncrypted: string): ConnectionCredentials {
@@ -45,11 +50,15 @@ export function parseConnectionCredentials(providerName: string, credentialsEncr
   } catch {
     throw AppError.badRequest("stored provider credentials could not be decrypted — reconnect the provider");
   }
-  const token = (parsed as { token?: unknown })?.token;
+  const envelope = parsed as { token?: unknown; refreshToken?: unknown };
+  const token = envelope?.token;
   if (typeof token !== "string" || !token) {
     throw AppError.badRequest(`stored ${providerName} credentials are incomplete — reconnect the provider`);
   }
-  return { token };
+  return {
+    token,
+    refreshToken: typeof envelope.refreshToken === "string" && envelope.refreshToken ? envelope.refreshToken : undefined,
+  };
 }
 
 export function providerFromConnection(connection: ProviderConnectionDocument): SourceControlProvider {

@@ -16,25 +16,19 @@ import type {
   ScmReviewComment,
   SourceControlProvider,
   CapabilityKey,
+  ScmTransport,
 } from "../types";
 import { AppError } from "../../../middleware/errorHandler";
 import { GitHubApiError } from "../../github/client";
+
+/** Re-exported for compatibility — the canonical home is now ../types. */
+export type { ScmTransport };
 
 /**
  * GitHub REST adapter (OAuth-user connection for M2; installation tokens in M3).
  * Wraps the existing GitHubClient transport — timeouts, retries and rate-limit
  * handling stay in the transport (provider-abstraction.md §1).
  */
-
-/** Minimal structural transport — GitHubClient satisfies it; tests inject fakes. */
-export interface ScmTransport {
-  get<T = unknown>(path: string, opts?: { raw?: boolean; accept?: string }): Promise<T>;
-  post<T = unknown>(path: string, body: unknown): Promise<T>;
-  put<T = unknown>(path: string, body?: unknown): Promise<T>;
-  patch<T = string>(path: string, body: unknown): Promise<T>;
-  del<T = unknown>(path: string): Promise<T>;
-  raw(path: string): Promise<string>;
-}
 
 // === GitHub REST payload shapes (never leave this file) ===
 

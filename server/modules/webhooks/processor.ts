@@ -10,14 +10,17 @@ import { enqueue } from "../jobs/queue";
 import { reserve, release } from "../usage/service";
 import { logger } from "../../config/logger";
 import { AppError } from "../../middleware/errorHandler";
+import { parseBitbucketPullPayload } from "../../integrations/source-control/bitbucket/webhooks";
 
 /**
- * Normalized webhook processor (M3, target-architecture §4).
+ * Normalized webhook processor (M3/M5, target-architecture §4).
  *
- * One job per ledger event: push / pr.opened / pr.updated / pr.closed /
- * pr.merged / review.submitted / check.completed / repo.* / installation.*.
- * The processor works off the persisted raw payload — never an extra
- * provider call — and AI review enqueueing is deduped per head SHA.
+ * One job per ledger event for BOTH providers: push / pr.opened / pr.updated /
+ * pr.closed / pr.merged / review.submitted / check.completed / repo.* /
+ * installation.*. The processor works off the persisted raw payload — never an
+ * extra provider call — and AI review enqueueing is deduped per head SHA.
+ * Provider-specific payload parsing happens once per provider at the top of
+ * each handler (raw → normalized fields); everything downstream is generic.
  */
 
 // === Raw payload shapes (subset needed; never leaves this module) =============
@@ -105,29 +108,41 @@ async function repositoriesForExternalId(provider: string, repositoryExternalId:
 
 // === PR mirror upsert (payload-only — no provider call) =======================
 
-function prMirrorUpdate(pr: GhEventPull, repoDefaultBranch: string | null | undefined) {
-  const now = new Date();
-  const state =
-    pr.state === "closed" && pr.merged_at ? "merged" : pr.state === "closed" ? "closed" : "open";
-  const author = pr.user?.login ?? "ghost";
+/** Normalized PR fields — identical across providers after payload parsing. */
+interface NormalizedPrFields {
+  number: number;
+  title: string;
+  state: "open" | "closed" | "merged";
+  isDraft: boolean;
+  sourceBranch: string;
+  destinationBranch: string;
+  url: string | null;
+  headSha: string | null;
+  authorLogin: string | null;
+  authorAvatarUrl: string | null;
+  additions?: number | null;
+  deletions?: number | null;
+}
 
+function prMirrorUpdate(pr: NormalizedPrFields, provider: string, repoDefaultBranch: string | null | undefined) {
+  const now = new Date();
   return {
     $set: {
-      title: pr.title ?? "(untitled)",
-      state,
-      isDraft: Boolean(pr.draft),
-      sourceBranch: pr.head?.ref ?? "",
-      destinationBranch: pr.base?.ref ?? repoDefaultBranch,
-      url: pr.html_url ?? "",
-      headSha: pr.head?.sha ?? null,
+      title: pr.title,
+      state: pr.state,
+      isDraft: pr.isDraft,
+      sourceBranch: pr.sourceBranch,
+      destinationBranch: pr.destinationBranch || repoDefaultBranch || "",
+      url: pr.url ?? "",
+      headSha: pr.headSha,
       lastSeenAt: now,
       ...(pr.additions != null ? { additions: pr.additions } : {}),
       ...(pr.deletions != null ? { deletions: pr.deletions } : {}),
     },
     $setOnInsert: {
-      provider: "github" as const,
-      number: pr.number ?? 0,
-      author: { login: author, avatarUrl: pr.user?.avatar_url ?? null },
+      provider: provider as "github" | "bitbucket",
+      number: pr.number,
+      author: { login: pr.authorLogin ?? "ghost", avatarUrl: pr.authorAvatarUrl },
       firstSeenAt: now,
     },
   };
@@ -136,7 +151,9 @@ function prMirrorUpdate(pr: GhEventPull, repoDefaultBranch: string | null | unde
 /**
  * Enqueues an AI review for a PR head exactly once (dedupe key
  * `pr-review:{repoId}:{headSha}` — target-architecture §4). Returns the
- * jobId or a reason the review was skipped.
+ * jobId or a reason the review was skipped. The job payload carries the
+ * provider + workspace so the worker resolves credentials via the
+ * workspace connection (webhook-triggered work has no session).
  */
 export async function enqueueAiReviewForHead(
   workspaceId: Types.ObjectId,
@@ -145,8 +162,9 @@ export async function enqueueAiReviewForHead(
   repoName: string,
   number: number,
   headSha: string,
+  provider: string = "github",
 ): Promise<{ enqueued: boolean; reason?: string; jobId?: string }> {
-  const mirror = await PullRequest.findOne({ repositoryId, provider: "github", number }).lean() as unknown as {
+  const mirror = await PullRequest.findOne({ repositoryId, provider, number }).lean() as unknown as {
     _id: Types.ObjectId;
     lastReviewedHeadSha?: string | null;
     isDraft?: boolean;
@@ -191,10 +209,12 @@ export async function enqueueAiReviewForHead(
         number: String(number),
         headSha,
         repositoryId: String(repositoryId),
+        workspaceId: String(workspaceId),
+        provider,
       },
     });
     await PullRequest.updateOne(
-      { repositoryId, provider: "github", number },
+      { repositoryId, provider, number },
       { $set: { lastReviewedHeadSha: headSha } },
     );
     return { enqueued: true, jobId: String(job._id) };
@@ -212,18 +232,45 @@ async function getWorkspaceOwnerId(workspaceId: Types.ObjectId): Promise<Types.O
 
 // === Event handlers ===========================================================
 
-async function handlePullRequestEvent(event: WebhookEventDocument): Promise<Record<string, unknown>> {
-  const payload = event.payload as GhEventPayload;
+/** GitHub payload → normalized PR fields. */
+function parseGithubPrFields(payload: GhEventPayload): NormalizedPrFields {
   const pr = payload.pull_request;
   if (!pr?.number) throw AppError.badRequest("pull_request webhook payload missing pull_request");
+  return {
+    number: pr.number,
+    title: pr.title ?? "(untitled)",
+    state:
+      pr.state === "closed" && pr.merged_at ? "merged" : pr.state === "closed" ? "closed" : "open",
+    isDraft: Boolean(pr.draft),
+    sourceBranch: pr.head?.ref ?? "",
+    destinationBranch: pr.base?.ref ?? "",
+    url: pr.html_url ?? null,
+    headSha: pr.head?.sha ?? null,
+    authorLogin: pr.user?.login ?? null,
+    authorAvatarUrl: pr.user?.avatar_url ?? null,
+    additions: pr.additions ?? null,
+    deletions: pr.deletions ?? null,
+  };
+}
 
-  const repos = await repositoriesForExternalId("github", event.repositoryExternalId);
+async function handlePullRequestEvent(event: WebhookEventDocument): Promise<Record<string, unknown>> {
+  const payload = event.payload as GhEventPayload;
+  const pr =
+    event.provider === "bitbucket"
+      ? (() => {
+          const fields = parseBitbucketPullPayload(payload);
+          if (!fields.number) throw AppError.badRequest("bitbucket pullrequest payload missing id");
+          return fields;
+        })()
+      : parseGithubPrFields(payload);
+
+  const repos = await repositoriesForExternalId(event.provider, event.repositoryExternalId);
   const results: Array<{ repositoryId: string; review?: { enqueued: boolean; reason?: string } }> = [];
 
   for (const repo of repos) {
-    const update = prMirrorUpdate(pr, repo.defaultBranch);
+    const update = prMirrorUpdate(pr, event.provider, repo.defaultBranch);
     await PullRequest.findOneAndUpdate(
-      { repositoryId: repo._id, provider: "github", number: pr.number },
+      { repositoryId: repo._id, provider: event.provider, number: pr.number },
       { ...update, $setOnInsert: { ...update.$setOnInsert, workspaceId: repo.workspaceId, repositoryId: repo._id } },
       { upsert: true },
     );
@@ -233,14 +280,15 @@ async function handlePullRequestEvent(event: WebhookEventDocument): Promise<Reco
       event.type === "pr.opened" ||
       (event.type === "pr.updated" && event.action === "synchronize");
     let review: { enqueued: boolean; reason?: string } | undefined;
-    if (actionable && pr.state === "open" && !pr.draft && pr.head?.sha) {
+    if (actionable && pr.state === "open" && !pr.isDraft && pr.headSha) {
       review = await enqueueAiReviewForHead(
         repo.workspaceId,
         repo._id,
         repo.ownerLabels.account,
         repo.name,
         pr.number,
-        pr.head.sha,
+        pr.headSha,
+        event.provider,
       );
     }
     results.push({ repositoryId: String(repo._id), review });
@@ -266,17 +314,39 @@ function checkStatusFromConclusion(conclusion: string | null | undefined, status
   }
 }
 
+function bitbucketStatusState(state: string | undefined): "none" | "pending" | "passing" | "failing" {
+  switch (state) {
+    case "SUCCESSFUL":
+      return "passing";
+    case "FAILED":
+      return "failing";
+    case "INPROGRESS":
+      return "pending";
+    default:
+      return "none";
+  }
+}
+
 async function handleCheckEvent(event: WebhookEventDocument): Promise<Record<string, unknown>> {
   const payload = event.payload as GhEventPayload;
   const suite = payload.check_suite ?? payload.check_run;
-  if (!suite?.head_sha) throw AppError.badRequest("check webhook payload missing head sha");
-  const nextStatus = checkStatusFromConclusion(suite.conclusion, suite.status);
+  const bbStatus = (event.payload as { commit_status?: { commit?: { hash?: string }; state?: string } }).commit_status;
+  // Bitbucket commit-status events carry the sha under commit_status.commit.hash
+  // — the normalized `externalId` from intake normalization is used as fallback.
+  const headSha =
+    suite?.head_sha ??
+    bbStatus?.commit?.hash ??
+    event.externalId;
+  if (!headSha) throw AppError.badRequest("check webhook payload missing head sha");
+  const nextStatus = event.provider === "bitbucket"
+    ? bitbucketStatusState(bbStatus?.state)
+    : checkStatusFromConclusion(suite?.conclusion, suite?.status);
 
-  const repos = await repositoriesForExternalId("github", event.repositoryExternalId);
+  const repos = await repositoriesForExternalId(event.provider, event.repositoryExternalId);
   let touched = 0;
   for (const repo of repos) {
     const res = await PullRequest.updateMany(
-      { repositoryId: repo._id, headSha: suite.head_sha },
+      { repositoryId: repo._id, headSha },
       { $set: { checkStatus: nextStatus } },
     );
     touched += res.modifiedCount ?? 0;
@@ -325,7 +395,7 @@ async function handleRepositoryEvent(event: WebhookEventDocument): Promise<Recor
 
   if (event.type === "repo.deleted") {
     const repos = await Repository.find({
-      provider: "github",
+      provider: event.provider,
       providerExternalId: event.repositoryExternalId,
     });
     for (const repo of repos) {
@@ -341,7 +411,7 @@ async function handleRepositoryEvent(event: WebhookEventDocument): Promise<Recor
     // reconciliation's job.
     if (payload.repository?.default_branch) {
       await Repository.updateMany(
-        { provider: "github", providerExternalId: event.repositoryExternalId, syncState: { $ne: "removed" } },
+        { provider: event.provider, providerExternalId: event.repositoryExternalId, syncState: { $ne: "removed" } },
         { $set: { defaultBranch: payload.repository.default_branch } },
       );
     }
