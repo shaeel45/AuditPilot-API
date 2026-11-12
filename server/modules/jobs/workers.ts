@@ -95,6 +95,13 @@ const HANDLERS: Record<JobType, Handler> = {
       auditId: result.auditId,
       branch: result.branch,
       issuesCount: result.issues.length,
+      findings: result.findings
+        ? {
+            created: result.findings.created,
+            updated: result.findings.updated,
+            reopened: result.findings.reopened,
+          }
+        : null,
     };
   },
 

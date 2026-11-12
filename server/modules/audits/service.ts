@@ -2,10 +2,15 @@ import mongoose from "mongoose";
 import { Audit, type AuditDocument } from "../../models/Audit";
 import { AuditItem, type AuditItemDocument } from "../../models/AuditItem";
 import { Report } from "../../models/Report";
+import { Repository } from "../../models/Repository";
+import { WorkspaceMember } from "../../models/WorkspaceMember";
+import { Finding } from "../../models/Finding";
 import { GitHubClient, GitHubApiError } from "../../integrations/github/client";
 import { runTask, untrustedDataBlock } from "../../integrations/ai/gateway";
 import { logger } from "../../config/logger";
 import { AppError } from "../../middleware/errorHandler";
+import { computeFingerprint } from "../findings/fingerprint";
+import { recordFindingsForAudit, type RawFinding, type RecordFindingsResult } from "../findings/service";
 const SOURCE_EXTENSIONS = [".js", ".ts", ".tsx", ".jsx", ".py", ".java", ".go", ".rb", ".php", ".cs", ".rs", ".cpp", ".c"];
 const CONFIG_FILES = ["package.json", "tsconfig.json", "README.md", "requirements.txt", "Gemfile", "go.mod", "composer.json", "docker-compose.yml", "Dockerfile"];
 const AUDIT_FILE_LIMIT = 8;
@@ -120,6 +125,50 @@ interface AuditIssue {
 async function resolveDefaultBranch(owner: string, repo: string, gh: GitHubClient): Promise<string> {
   const repoInfo = await gh.get<{ default_branch?: string }>(`/repos/${owner}/${repo}`);
   return repoInfo.default_branch || "main";
+}
+
+interface RepoBinding {
+  workspaceId: string;
+  repositoryId: string;
+}
+
+/** Maps the AI's free-form issue type onto the FindingCategory enum (quality = honest fallback). */
+function categorizeIssueType(type?: string): RawFinding["category"] {
+  const known = ["security", "performance", "accessibility", "dependency", "configuration", "architecture"] as const;
+  const value = (type ?? "").trim().toLowerCase();
+  return (known as readonly string[]).includes(value) ? (value as RawFinding["category"]) : "quality";
+}
+
+/** AI severity free-form → the four-value enum, medium fallback. */
+function normalizeSeverity(severity?: unknown): RawFinding["severity"] {
+  return (["critical", "high", "medium", "low"] as const).includes(severity as never)
+    ? (severity as RawFinding["severity"])
+    : "medium";
+}
+
+/**
+ * M4: binds a repo audit to the repository mirror so its results feed the
+ * long-lived Finding lifecycle. Resolution is strict: the (owner, name) pair
+ * must match a registered repository inside one of the requesting user's
+ * ACTIVE workspaces — otherwise the audit stays legacy (user-scoped) and the
+ * migration report keeps reporting it as legacy-unlinked.
+ */
+async function resolveRepoBinding(userId: string, owner: string, repo: string): Promise<RepoBinding | null> {
+  const memberships = await WorkspaceMember.find({ userId, status: "active" })
+    .select("workspaceId")
+    .lean();
+  if (memberships.length === 0) return null;
+  const repoRow = await Repository.findOne({
+    provider: "github",
+    "ownerLabels.account": owner,
+    name: repo,
+    workspaceId: { $in: memberships.map(m => m.workspaceId) },
+    syncState: { $ne: "removed" },
+  })
+    .sort({ createdAt: 1 })
+    .lean();
+  if (!repoRow) return null;
+  return { workspaceId: String(repoRow.workspaceId), repositoryId: String(repoRow._id) };
 }
 
 function selectAuditableFiles(paths: string[]): string[] {
@@ -312,12 +361,14 @@ function normalizeIssues(rawIssues: unknown): AuditIssue[] {
   });
 }
 
-interface RepoAuditResult {
+export interface RepoAuditResult {
   audit: { _id: unknown; title: string; status: string; priority: string };
   issues: AuditIssue[];
   auditId: string;
   itemIds: string[];
   branch: string;
+  /** Findings lifecycle stats — null when the audit stayed legacy (no repository binding). */
+  findings: RecordFindingsResult | null;
 }
 
 /** Runs the full repo audit synchronously (protected by user's plan check in the route). */
@@ -327,6 +378,20 @@ export async function runRepoAudit(input: RepoAuditInput): Promise<RepoAuditResu
 
   // 1. Resolve target branch
   const targetBranch = requestedBranch || (await resolveDefaultBranch(owner, repo, gh));
+
+  // 1b. Workspace binding (M4): audits for registered repositories get
+  // workspace/repository/provider/commitSha stamped on so their issues can
+  // feed the long-lived Finding lifecycle.
+  const binding = await resolveRepoBinding(input.userId, owner, repo);
+  let commitSha: string | null = null;
+  if (binding) {
+    try {
+      const head = await gh.get<{ sha: string }>(`/repos/${owner}/${repo}/commits/${targetBranch}`);
+      commitSha = head.sha;
+    } catch (err) {
+      logger.warn({ owner, repo, err: (err as Error).message }, "could not resolve audit commitSha");
+    }
+  }
 
   // 2. Fetch the full tree for that branch
   await onProgress?.({ stage: "fetching", percent: 15, message: `Fetching file tree (${targetBranch})…` });
@@ -411,7 +476,38 @@ export async function runRepoAudit(input: RepoAuditInput): Promise<RepoAuditResu
     );
   }
 
-  // 5. Persist audit + items (owned by the requesting user)
+  // 5. Enrich issues once: file resolution (the AI's hint is checked against
+  // the REAL tree we fetched — a bogus hint like "Root" must never be
+  // persisted), fingerprint (M4), and a best-effort line number.
+  const enriched = issues.map(issue => {
+    const resolvedFile = resolveFilePath(issue.file ? String(issue.file) : "", allPaths);
+    const oldCode = issue.fix?.old_code || (issue.old_code as string) || null;
+    let lineStart: number | null = null;
+    if (resolvedFile && oldCode) {
+      const content = fileEvidence.get(resolvedFile);
+      if (content) {
+        const loc = locateCode(content, oldCode);
+        // Only exact anchors become lineStart — a whitespace-normalized
+        // position is not precise enough to display.
+        if (loc?.exact) lineStart = loc.line;
+      }
+    }
+    return {
+      issue,
+      resolvedFile,
+      oldCode,
+      lineStart,
+      fingerprint: computeFingerprint({
+        filePath: resolvedFile,
+        issueType: issue.type ?? null,
+        code: oldCode,
+        description: String(issue.description || ""),
+      }),
+    };
+  });
+
+  // 5b. Persist the audit (owned by the requesting user; workspace-bound when
+  // the repository is registered in one of the user's workspaces).
   await onProgress?.({ stage: "verifying", percent: 90, message: "Saving audit results…" });
   const audit = await createAudit({
     userId: ownerObjectId,
@@ -421,25 +517,75 @@ export async function runRepoAudit(input: RepoAuditInput): Promise<RepoAuditResu
     priority: issues.some(i => i.severity === "critical") ? "critical" : "medium",
     scope: "Global Repository Scan",
     branch: targetBranch,
+    ...(binding
+      ? {
+          workspaceId: new mongoose.Types.ObjectId(binding.workspaceId),
+          repositoryId: new mongoose.Types.ObjectId(binding.repositoryId),
+          provider: "github" as const,
+          commitSha,
+          auditType: "repo_full" as const,
+        }
+      : {}),
   });
 
+  // 5c. Findings lifecycle (M4): upsert the run's issues into the long-lived
+  // Finding collection — dedupe on insert, reopen on regression. Unbound
+  // (legacy) audits keep their user-scoped shape with no Finding writes.
+  let findings: RecordFindingsResult | null = null;
+  const findingIdMap = new Map<string, string>();
+  if (binding) {
+    const rawFindings: RawFinding[] = enriched
+      .filter(e => e.resolvedFile)
+      .map(e => ({
+        category: categorizeIssueType(e.issue.type),
+        severity: normalizeSeverity(e.issue.severity),
+        filePath: e.resolvedFile!,
+        lineStart: e.lineStart,
+        lineEnd: e.lineStart,
+        excerpt: e.oldCode,
+        description: String(e.issue.description || "Point of interest detected"),
+        recommendation: e.issue.fix?.new_code ? String(e.issue.fix.new_code) : null,
+        ruleId: null,
+      }));
+    if (rawFindings.length > 0) {
+      findings = await recordFindingsForAudit({
+        workspaceId: binding.workspaceId,
+        repositoryId: binding.repositoryId,
+        auditId: String(audit._id),
+        findings: rawFindings,
+      });
+      const findingDocs = await Finding.find({
+        repositoryId: binding.repositoryId,
+        fingerprint: { $in: findings.fingerprints },
+      })
+        .select("_id fingerprint")
+        .lean();
+      for (const doc of findingDocs) {
+        findingIdMap.set(doc.fingerprint, String(doc._id));
+      }
+      logger.info(
+        { owner, repo, created: findings.created, updated: findings.updated, reopened: findings.reopened },
+        "findings lifecycle updated by repo audit",
+      );
+    }
+  }
+
   const itemIds: string[] = [];
-  for (const issue of issues) {
-    // Resolve the AI's file hint against the REAL tree we fetched — a bogus
-    // hint ("Root", a bare basename, "config"…) must never be persisted as a
-    // path, otherwise fix-preview fetches a non-existent file.
-    const resolvedFile = resolveFilePath(issue.file ? String(issue.file) : "", allPaths);
+  for (const e of enriched) {
+    const findingId = findingIdMap.get(e.fingerprint);
     const item = await createAuditItem({
       auditId: audit._id,
       userId: ownerObjectId,
-      label: String(issue.description || "Point of interest detected"),
-      type: String(issue.type || "security"),
-      value: resolvedFile ?? "",
-      severity: (issue.severity as never) || "medium",
-      old_code: issue.fix?.old_code || (issue.old_code as string),
-      new_code: issue.fix?.new_code || (issue.new_code as string),
+      label: String(e.issue.description || "Point of interest detected"),
+      type: String(e.issue.type || "security"),
+      value: e.resolvedFile ?? "",
+      severity: normalizeSeverity(e.issue.severity),
+      old_code: e.issue.fix?.old_code || (e.issue.old_code as string),
+      new_code: e.issue.fix?.new_code || (e.issue.new_code as string),
       complianceStatus: "non_compliant",
-      auditorNotes: `Rank: ${issue.severity}. Recommendation: ${issue.new_code ? "Apply suggested fix" : "Manual review required"}`,
+      auditorNotes: `Rank: ${e.issue.severity}. Recommendation: ${e.issue.fix?.new_code ? "Apply suggested fix" : "Manual review required"}`,
+      fingerprint: e.fingerprint,
+      ...(findingId ? { findingId: new mongoose.Types.ObjectId(findingId) } : {}),
     });
     itemIds.push(String(item._id));
   }
@@ -450,6 +596,7 @@ export async function runRepoAudit(input: RepoAuditInput): Promise<RepoAuditResu
     auditId: String(audit._id),
     itemIds,
     branch: targetBranch,
+    findings,
   };
 }
 

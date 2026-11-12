@@ -46,6 +46,10 @@ export interface FindingDocument extends Document {
   firstDetectedAt: Date;
   lastDetectedAt: Date;
   resolvedAt?: Date | null;
+  /** True once the issue reappeared after being fixed/verified (M4). */
+  regression: boolean;
+  /** How many times the issue regressed (incremented on each reopen). */
+  regressionCount: number;
   relatedPullRequests: Types.ObjectId[];
   relatedCommits: string[];
   createdAt: Date;
@@ -80,6 +84,8 @@ const findingSchema: Schema<FindingDocument> = new mongoose.Schema(
     firstDetectedAt: { type: Date, default: Date.now },
     lastDetectedAt: { type: Date, default: Date.now },
     resolvedAt: { type: Date, default: null },
+    regression: { type: Boolean, default: false },
+    regressionCount: { type: Number, default: 0 },
     relatedPullRequests: { type: [mongoose.Schema.Types.ObjectId], default: [] },
     relatedCommits: { type: [String], default: [] },
   },
