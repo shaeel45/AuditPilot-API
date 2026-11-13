@@ -112,6 +112,14 @@ const envSchema = z.object({
     .string()
     .optional()
     .transform(v => v === "1" || v === "true"),
+
+  // M6 staged audit engine budgets (audit-engine.md §5) — bounded cost per run.
+  AUDIT_MAX_TREE_ENTRIES: z.coerce.number().int().positive().default(10000),
+  AUDIT_MAX_FILES_FETCHED: z.coerce.number().int().positive().default(40),
+  AUDIT_FILE_CHAR_LIMIT: z.coerce.number().int().positive().default(3000),
+  AUDIT_TRIAGE_CALLS: z.coerce.number().int().min(0).default(6),
+  AUDIT_DEEP_CALLS: z.coerce.number().int().min(0).default(4),
+  AUDIT_OSV_MAX_DEPS: z.coerce.number().int().min(0).default(30),
 });
 
 export type EnvSource = Record<string, string | undefined>;

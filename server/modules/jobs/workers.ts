@@ -1,8 +1,6 @@
-import { githubTokenForUser } from "../auth/service";
 import { runRepoAudit } from "../audits/service";
 import { reviewPullRequest } from "../reviews/service";
 import { generateInsightsReport } from "../reports/service";
-import { githubClientFromToken } from "../../integrations/github/client";
 import { providerForUser, providerForWorkspace } from "../workspaces/provider-resolution";
 import type { SourceControlProvider } from "../../integrations/source-control/types";
 import { syncRepositoryRecord, syncRepositoryPullRequests } from "../workspaces/sync";
@@ -55,15 +53,6 @@ function payloadAs<T extends Record<string, unknown>>(payload: Record<string, un
   return payload as T;
 }
 
-/** Resolves a decryptable GitHub token for the job owner or throws. */
-async function requireGithubToken(userId: string): Promise<string> {
-  const token = await githubTokenForUser(userId);
-  if (!token) {
-    throw AppError.unauthorized("No GitHub token on record for this user — reconnect GitHub access.");
-  }
-  return token;
-}
-
 /** Which usage reservation each job type consumed (null = not counted). */
 const USAGE_ACTION_BY_JOB: Record<JobType, UsageAction | null> = {
   "repo-audit": "audit",
@@ -80,14 +69,38 @@ const HANDLERS: Record<JobType, Handler> = {
   "repo-audit": async (job, deps) => {
     const { owner, repo, requestedBranch } = payloadAs<{ owner: string; repo: string; requestedBranch?: string }>(job.payload);
     const userId = String(job.userId);
-    const token = await requireGithubToken(userId);
-    const gh = githubClientFromToken(token);
+    await deps.queue.setProgress(job._id, {
+      stage: "fetching",
+      percent: 5,
+      message: "Starting repository audit…",
+    });
+    // Provider-aware credential sourcing (M6): when the repository is
+    // mirrored in one of the owner's workspaces, the audit runs on that
+    // workspace's connection (Bitbucket included); legacy/unbound repos keep
+    // the user's GitHub token via the migration safety net.
+    const repoRow = await Repository.findOne({
+      "ownerLabels.account": owner,
+      name: repo,
+      syncState: { $ne: "removed" },
+    })
+      .sort({ createdAt: 1 })
+      .lean() as { provider: "github" | "bitbucket"; workspaceId?: unknown } | null;
+    let resolvedProvider: SourceControlProvider;
+    if (repoRow?.workspaceId) {
+      try {
+        resolvedProvider = await providerForWorkspace(String(repoRow.workspaceId), repoRow.provider);
+      } catch {
+        resolvedProvider = await providerForUser(userId);
+      }
+    } else {
+      resolvedProvider = await providerForUser(userId);
+    }
 
     const result = await runRepoAudit({
       owner,
       repo,
       requestedBranch,
-      gh,
+      provider: resolvedProvider,
       userId,
       onProgress: snapshot => deps.queue.setProgress(job._id, snapshot),
     });

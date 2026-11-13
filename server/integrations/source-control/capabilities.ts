@@ -20,6 +20,7 @@ export const GITHUB_CAPABILITIES: ReadonlySet<CapabilityKey> = new Set<Capabilit
   "branch.create",
   "commit.multiFile",
   "repos.listPaginated",
+  "tree.listRecursive",
 ]);
 
 /**
@@ -27,7 +28,9 @@ export const GITHUB_CAPABILITIES: ReadonlySet<CapabilityKey> = new Set<Capabilit
  * - draft PRs don't exist on Bitbucket Cloud → `pullRequests.draft` absent,
  *   adapters map draft state to `false` and drop the filter/field;
  * - `checks.status` uses the commit statuses (build) endpoint
- *   `/2.0/repositories/{w}/{r}/commit/{sha}/statuses`.
+ *   `/2.0/repositories/{w}/{r}/commit/{sha}/statuses`;
+ * - `tree.listRecursive` uses the src browsing endpoint with
+ *   `?max_depth=N&pagelen=100` (555 on excessive depth → BFS fallback).
  */
 export const BITBUCKET_CAPABILITIES: ReadonlySet<CapabilityKey> = new Set<CapabilityKey>([
   "listPullRequests.allAuthors",
@@ -42,6 +45,7 @@ export const BITBUCKET_CAPABILITIES: ReadonlySet<CapabilityKey> = new Set<Capabi
   "branch.create",
   "commit.multiFile",
   "repos.listPaginated",
+  "tree.listRecursive",
 ]);
 
 export function capabilitiesFor(provider: ProviderName): ReadonlySet<CapabilityKey> {

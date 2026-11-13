@@ -14,6 +14,8 @@ import type {
   ScmPullRequestSummary,
   ScmRepository,
   ScmReviewComment,
+  ScmTree,
+  ScmTreeEntry,
   SourceControlProvider,
   CapabilityKey,
   ScmTransport,
@@ -270,6 +272,120 @@ export class BitbucketProvider implements SourceControlProvider {
       if (err instanceof BitbucketApiError && err.status === 404) return null;
       throw err;
     }
+  }
+
+  /**
+   * Recursive tree listing (M6 discovery). Primary path is the src browsing
+   * endpoint with `?max_depth=N&pagelen=100` (BFS, one request); Bitbucket
+   * returns 555 when the depth is too large for huge repos, so we fall back
+   * to walking directories one level at a time with the same entry budget.
+   */
+  async listTree(
+    owner: string,
+    repo: string,
+    ref?: string,
+    opts?: { maxEntries?: number },
+  ): Promise<ScmTree> {
+    const maxEntries = opts?.maxEntries ?? 100_000;
+    const node = validateRef(ref) || (await this.defaultBranchOf(owner, repo));
+    if (!node) throw AppError.badRequest("unable to resolve a ref for the tree request");
+    const encodedNode = encodeURIComponent(node);
+
+    try {
+      return await this.listTreeRecursive(owner, repo, encodedNode, maxEntries);
+    } catch {
+      // fall through to the BFS walk below
+    }
+    return this.listTreeWalk(owner, repo, encodedNode, maxEntries);
+  }
+
+  /** One-shot `max_depth` listing; a thrown error (e.g. 555) falls back to BFS. */
+  private async listTreeRecursive(
+    owner: string,
+    repo: string,
+    encodedNode: string,
+    maxEntries: number,
+  ): Promise<ScmTree> {
+    const entries: ScmTreeEntry[] = [];
+    let truncated = false;
+    let next = `${this.repoPath(owner, repo)}/src/${encodedNode}/?max_depth=10&pagelen=100`;
+    while (next) {
+      const data = await this.transport.get<{
+        values?: Array<{ path?: string; type?: string; size?: number }>;
+        next?: string;
+      }>(next);
+      for (const entry of data.values ?? []) {
+        if (!entry.path) continue;
+        if (entries.length >= maxEntries) {
+          truncated = true;
+          break;
+        }
+        entries.push({
+          path: entry.path,
+          type: entry.type === "commit_directory" ? "dir" : "file",
+          size: typeof entry.size === "number" ? entry.size : null,
+          sha: null,
+        });
+      }
+      if (truncated) {
+        next = "";
+        break;
+      }
+      // The `next` link is an absolute URL — rewrite it to a relative path
+      // for the transport while stripping the fixed host prefix.
+      next = data.next
+        ? data.next.replace(/^https?:\/\/[^/]+\/2\.0\//, "")
+        : "";
+    }
+    return { entries, truncated, headSha: null };
+  }
+
+  /** BFS directory walk with per-level paged listings (budget-capped). */
+  private async listTreeWalk(
+    owner: string,
+    repo: string,
+    encodedNode: string,
+    maxEntries: number,
+  ): Promise<ScmTree> {
+    const entries: ScmTreeEntry[] = [];
+    let truncated = false;
+    let headSha: string | null = null;
+    const queue: string[] = [""];
+    while (queue.length > 0) {
+      const dir = queue.shift()!;
+      let page = 1;
+      for (;;) {
+        const qs = new URLSearchParams({ pagelen: "100", page: String(page) });
+        const pathPrefix = dir ? `${dir}/` : "";
+        const data = await this.transport.get<{
+          values?: Array<{ path?: string; type?: string; size?: number }>;
+          next?: string;
+        }>(`${this.repoPath(owner, repo)}/src/${encodedNode}/${pathPrefix}?${qs.toString()}`);
+        for (const entry of data.values ?? []) {
+          if (!entry.path) continue;
+          if (entries.length >= maxEntries) {
+            truncated = true;
+            queue.length = 0;
+            break;
+          }
+          const isDir = entry.type === "commit_directory";
+          entries.push({
+            path: entry.path,
+            type: isDir ? "dir" : "file",
+            size: typeof entry.size === "number" ? entry.size : null,
+            sha: null,
+          });
+          if (isDir) queue.push(entry.path);
+        }
+        if (data.next) {
+          page++;
+          continue;
+        }
+        break;
+      }
+      if (truncated) break;
+    }
+    return { entries, truncated, headSha };
   }
 
   // === Pull requests ===

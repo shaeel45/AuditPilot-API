@@ -70,12 +70,33 @@ export interface TaskDef {
 }
 
 /** Explicit union (deriving it from TASKS would create a circular alias). */
-export type TaskName = "repo-audit" | "pr-review" | "report-insights";
+export type TaskName =
+  | "repo-audit" // legacy single-shot audit (kept until M6 flows migrate)
+  | "repo-audit:triage" // M6 staged engine: breadth chunk investigations
+  | "repo-audit:deep" // M6 staged engine: risky-file deep investigations
+  | "pr-review"
+  | "report-insights";
 
 const taskDefs: Record<TaskName, TaskDef> = {
   "repo-audit": {
     tier: "triage",
     promptId: "repo-audit:v1",
+    schema: issuesOutputSchema,
+    maxAttempts: 3,
+  },
+  /**
+   * M6 staged engine (audit-engine.md §5): tier routing is real — triage for
+   * breadth chunks, deep for risky files/high-severity scanner findings.
+   */
+  "repo-audit:triage": {
+    tier: "triage",
+    promptId: "repo-audit:triage:v1",
+    schema: issuesOutputSchema,
+    maxAttempts: 3,
+  },
+  "repo-audit:deep": {
+    tier: "deep",
+    promptId: "repo-audit:deep:v1",
     schema: issuesOutputSchema,
     maxAttempts: 3,
   },
@@ -150,6 +171,8 @@ export interface RunTaskMessages {
 export interface RunTaskContext {
   userId?: string | unknown;
   jobId?: string | unknown;
+  /** Pipeline stage label (M6) — recorded on AIUsage for stage-level cost. */
+  stage?: string;
   /** Injectable for tests. */
   client?: Pick<OpenAI, "chat">;
 }
@@ -167,6 +190,7 @@ async function recordUsage(
   promptVersion: string,
   response: ChatChoiceResponse,
   ctx: RunTaskContext,
+  extras?: { wallTimeMs?: number; retries?: number },
 ): Promise<void> {
   try {
     await AIUsage.create({
@@ -177,6 +201,9 @@ async function recordUsage(
       completionTokens: response.usage?.completion_tokens ?? 0,
       userId: ctx.userId ?? undefined,
       jobId: ctx.jobId ?? undefined,
+      stage: ctx.stage ?? undefined,
+      wallTimeMs: extras?.wallTimeMs ?? undefined,
+      retries: extras?.retries ?? undefined,
     });
   } catch (err) {
     // Cost tracking must never break the product flow.
@@ -212,6 +239,7 @@ export async function runTask<T>(
   const def = TASKS[taskName];
   const client = ctx.client ?? ai();
   const model = def.tier === "deep" ? deepModel() : triageModel();
+  const startedAt = Date.now();
 
   const baseMessages: OpenAI.Chat.ChatCompletionMessageParam[] = [
     { role: "system", content: systemBase(messages.system) },
@@ -263,7 +291,10 @@ export async function runTask<T>(
       continue;
     }
 
-    await recordUsage(taskName, model, def.promptId, response, ctx);
+    await recordUsage(taskName, model, def.promptId, response, ctx, {
+      wallTimeMs: Date.now() - startedAt,
+      retries: attempt - 1,
+    });
 
     const content = response.choices?.[0]?.message?.content ?? "";
     const parsed = safeJsonParse(content);

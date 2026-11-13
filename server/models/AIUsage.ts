@@ -16,6 +16,12 @@ export interface AIUsageDocument extends Document {
   completionTokens: number;
   userId?: mongoose.Types.ObjectId;
   jobId?: mongoose.Types.ObjectId;
+  /** Pipeline stage label (M6 staged engine) — enables stage-level cost rollups. */
+  stage?: string;
+  /** Wall time of the model call (M6). */
+  wallTimeMs?: number;
+  /** Retry count before this response (M6). */
+  retries?: number;
   createdAt: Date;
 }
 
@@ -28,6 +34,9 @@ const aiUsageSchema: Schema<AIUsageDocument> = new mongoose.Schema(
     completionTokens: { type: Number, default: 0 },
     userId: { type: mongoose.Schema.Types.ObjectId, ref: "User", index: true },
     jobId: { type: mongoose.Schema.Types.ObjectId, ref: "Job", index: true },
+    stage: { type: String },
+    wallTimeMs: { type: Number },
+    retries: { type: Number, default: 0 },
   },
   { timestamps: true },
 );

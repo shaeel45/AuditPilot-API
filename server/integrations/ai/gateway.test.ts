@@ -1,10 +1,17 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, vi, beforeAll, afterAll } from "vitest";
 import type OpenAI from "openai";
 import { startTestDb, stopTestDb } from "../../test/helpers/db";
 import { runTask, TASKS, systemBase, untrustedDataBlock, type RunTaskContext } from "./gateway";
-import { DEFAULT_TRIAGE_MODEL } from "./openaiClient";
+import { DEFAULT_TRIAGE_MODEL, deepModel } from "./openaiClient";
 import { AIUsage } from "../../models/AIUsage";
 import { logger } from "../../config/logger";
+
+// deepModel reads ENV at call time and ENV is frozen in tests — mock the
+// resolver so the deep tier is observably distinct from triage.
+vi.mock("./openaiClient", async importOriginal => {
+  const actual = await importOriginal<typeof import("./openaiClient")>();
+  return { ...actual, deepModel: vi.fn(() => "deep-model-for-tests") };
+});
 
 beforeAll(async () => {
   await startTestDb("gateway-test");
@@ -52,6 +59,23 @@ describe("AI gateway", () => {
     expect(model).toBe(DEFAULT_TRIAGE_MODEL);
     expect(data.issues).toHaveLength(1);
     expect((invocations[0].input as { model: string }).model).toBe(DEFAULT_TRIAGE_MODEL);
+  });
+
+  it("task→model matrix: staged engine tiers route triage vs deep models (A-07)", async () => {
+    const out = JSON.stringify({ issues: [] });
+    expect(TASKS["repo-audit:triage"].tier).toBe("triage");
+    expect(TASKS["repo-audit:deep"].tier).toBe("deep");
+
+      const triage = fakeClient([{ result: { choices: [{ message: { content: out } }] } }]);
+      const { model: triageUsed } = await runTask("repo-audit:triage", { system: "s", user: "u" }, { ...ctx, client: triage.client });
+      expect(triageUsed).toBe(DEFAULT_TRIAGE_MODEL);
+      expect((invocationsOfNode(triage.invocations, 0) as unknown as { model: string }).model).toBe(DEFAULT_TRIAGE_MODEL);
+
+      const deep = fakeClient([{ result: { choices: [{ message: { content: out } }] } }]);
+      const { model: deepUsed } = await runTask("repo-audit:deep", { system: "s", user: "u" }, { ...ctx, client: deep.client });
+      expect(deepUsed).toBe("deep-model-for-tests");
+      expect((invocationsOfNode(deep.invocations, 0) as unknown as { model: string }).model).toBe("deep-model-for-tests");
+    expect(deepModel).toHaveBeenCalled();
   });
 
   it("COMMITS the zod gate: schema-invalid output is retried with a corrective re-ask, then rejected", async () => {

@@ -412,7 +412,75 @@ describe("BitbucketProvider contract", () => {
     expect(provider.capabilities.has("listPullRequests.stateMerged")).toBe(true);
     expect(provider.capabilities.has("checks.status")).toBe(true);
     expect(provider.capabilities.has("commit.multiFile")).toBe(true);
+    expect(provider.capabilities.has("tree.listRecursive")).toBe(true);
     // Drafts don't exist on Bitbucket Cloud — the capability is absent.
     expect(provider.capabilities.has("pullRequests.draft")).toBe(false);
+  });
+
+  it("listTree: recursive max_depth listing with paged `next` links", async () => {
+    const { transport, calls } = fakeTransport(call => {
+      if (call.path.endsWith("?max_depth=10&pagelen=100")) {
+        return {
+          values: [
+            { path: "src", type: "commit_directory" },
+            { path: "src/index.ts", type: "commit_file", size: 1024 },
+            { path: "README.md", type: "commit_file", size: 80 },
+          ],
+          next: "https://api.bitbucket.org/2.0/repositories/atlassian/hello-world/src/{ref}/?max_depth=10&pagelen=100&page=2",
+        };
+      }
+      return {
+        values: [{ path: "docs/guide.md", type: "commit_file", size: 40 }],
+        next: undefined,
+      };
+    });
+    const provider = new BitbucketProvider(transport);
+    const tree = await provider.listTree("atlassian", "hello-world", "main");
+    expect(tree.truncated).toBe(false);
+    expect(tree.entries).toHaveLength(4);
+    expect(tree.entries[0]).toMatchObject({ path: "src", type: "dir", sha: null });
+    expect(tree.entries[1]).toMatchObject({ path: "src/index.ts", type: "file", size: 1024 });
+    // The `next` link was rewritten from an absolute URL to a relative path.
+    expect(calls.some(c => c.path.includes("/src/{ref}/?max_depth=10&pagelen=100&page=2"))).toBe(true);
+  });
+
+  it("listTree: max_depth rejection (555) falls back to a BFS directory walk", async () => {
+    let listTreeCalls = 0;
+    const { transport } = fakeTransport(call => {
+      if (call.path.includes("?max_depth=10")) {
+        listTreeCalls++;
+        throw new Error("555 tree too large");
+      }
+      if (call.path === "/repositories/atlassian/hello-world/src/main/?pagelen=100&page=1") {
+        return {
+          values: [
+            { path: "src", type: "commit_directory" },
+            { path: "README.md", type: "commit_file", size: 80 },
+          ],
+        };
+      }
+      if (call.path === "/repositories/atlassian/hello-world/src/main/src/?pagelen=100&page=1") {
+        return { values: [{ path: "src/index.ts", type: "commit_file", size: 1024 }] };
+      }
+      throw new Error(`unexpected call: ${call.path}`);
+    });
+    const provider = new BitbucketProvider(transport);
+    const tree = await provider.listTree("atlassian", "hello-world", "main");
+    expect(listTreeCalls).toBe(1);
+    expect(tree.truncated).toBe(false);
+    expect(tree.entries.map(e => e.path).sort()).toEqual([
+      "README.md", "src", "src/index.ts",
+    ]);
+    expect(tree.entries.find(e => e.path === "src")?.type).toBe("dir");
+  });
+
+  it("listTree: maxEntries budget flags truncation", async () => {
+    const { transport } = fakeTransport(() => ({
+      values: Array.from({ length: 5 }, (_, i) => ({ path: `f${i}.ts`, type: "commit_file" })),
+    }));
+    const provider = new BitbucketProvider(transport);
+    const tree = await provider.listTree("atlassian", "hello-world", "main", { maxEntries: 3 });
+    expect(tree.entries).toHaveLength(3);
+    expect(tree.truncated).toBe(true);
   });
 });

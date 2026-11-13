@@ -6,15 +6,12 @@ import { Repository } from "../../models/Repository";
 import { WorkspaceMember } from "../../models/WorkspaceMember";
 import { Finding } from "../../models/Finding";
 import { GitHubClient, GitHubApiError } from "../../integrations/github/client";
-import { runTask, untrustedDataBlock } from "../../integrations/ai/gateway";
+import type { SourceControlProvider } from "../../integrations/source-control/types";
 import { logger } from "../../config/logger";
 import { AppError } from "../../middleware/errorHandler";
 import { computeFingerprint } from "../findings/fingerprint";
 import { recordFindingsForAudit, type RawFinding, type RecordFindingsResult } from "../findings/service";
-const SOURCE_EXTENSIONS = [".js", ".ts", ".tsx", ".jsx", ".py", ".java", ".go", ".rb", ".php", ".cs", ".rs", ".cpp", ".c"];
-const CONFIG_FILES = ["package.json", "tsconfig.json", "README.md", "requirements.txt", "Gemfile", "go.mod", "composer.json", "docker-compose.yml", "Dockerfile"];
-const AUDIT_FILE_LIMIT = 8;
-const FILE_CHAR_LIMIT = 3000;
+import { runStagedAudit } from "./engine/pipeline";
 
 // --- CRUD (thin wrappers; ownership filtering is enforced by callers) ---
 
@@ -103,12 +100,13 @@ interface RepoAuditInput {
   owner: string;
   repo: string;
   requestedBranch?: string;
-  gh: GitHubClient;
+  /** Provider-agnostic source-control adapter (M6 staged engine). */
+  provider: SourceControlProvider;
   /** Owning user — stamped onto the audit and every item it produces. */
   userId: string;
   /**
    * Progress hook — the job worker passes one that funnels into the queue;
-   * HTTP callers may omit it (migrated 1:1 from the legacy synchronous flow).
+   * HTTP callers may omit it.
    */
   onProgress?: (snapshot: { stage: "fetching" | "analyzing" | "verifying"; percent: number; message?: string }) => void | Promise<void>;
 }
@@ -122,24 +120,13 @@ interface AuditIssue {
   [k: string]: unknown;
 }
 
-async function resolveDefaultBranch(owner: string, repo: string, gh: GitHubClient): Promise<string> {
-  const repoInfo = await gh.get<{ default_branch?: string }>(`/repos/${owner}/${repo}`);
-  return repoInfo.default_branch || "main";
-}
-
 interface RepoBinding {
   workspaceId: string;
   repositoryId: string;
+  provider: "github" | "bitbucket";
 }
 
-/** Maps the AI's free-form issue type onto the FindingCategory enum (quality = honest fallback). */
-function categorizeIssueType(type?: string): RawFinding["category"] {
-  const known = ["security", "performance", "accessibility", "dependency", "configuration", "architecture"] as const;
-  const value = (type ?? "").trim().toLowerCase();
-  return (known as readonly string[]).includes(value) ? (value as RawFinding["category"]) : "quality";
-}
-
-/** AI severity free-form → the four-value enum, medium fallback. */
+/** Severity free-form → the four-value enum, medium fallback. */
 function normalizeSeverity(severity?: unknown): RawFinding["severity"] {
   return (["critical", "high", "medium", "low"] as const).includes(severity as never)
     ? (severity as RawFinding["severity"])
@@ -158,8 +145,9 @@ async function resolveRepoBinding(userId: string, owner: string, repo: string): 
     .select("workspaceId")
     .lean();
   if (memberships.length === 0) return null;
+  // Provider-agnostic (M6): audits run against whatever provider hosts the
+  // mirrored repository — the workspace connection supplies the credentials.
   const repoRow = await Repository.findOne({
-    provider: "github",
     "ownerLabels.account": owner,
     name: repo,
     workspaceId: { $in: memberships.map(m => m.workspaceId) },
@@ -168,24 +156,11 @@ async function resolveRepoBinding(userId: string, owner: string, repo: string): 
     .sort({ createdAt: 1 })
     .lean();
   if (!repoRow) return null;
-  return { workspaceId: String(repoRow.workspaceId), repositoryId: String(repoRow._id) };
-}
-
-function selectAuditableFiles(paths: string[]): string[] {
-  const isConfig = (p: string) => CONFIG_FILES.some(cfg => p.toLowerCase().endsWith(cfg));
-  const isBadPath = (p: string) =>
-    p.toLowerCase().includes("node_modules") ||
-    p.toLowerCase().includes("dist") ||
-    p.toLowerCase().includes("build") ||
-    p.toLowerCase().includes(".git");
-  const isSource = (p: string) =>
-    SOURCE_EXTENSIONS.some(ext => p.toLowerCase().endsWith(ext)) && !isBadPath(p);
-  const notBinary = (p: string) =>
-    !/\.(png|jpg|jpeg|gif|pdf|zip|mp4|mp3|woff2?)$/i.test(p);
-
-  const prioritized = paths.filter(p => (isConfig(p) || isSource(p)) && notBinary(p));
-  const finalFiles = prioritized.length > 0 ? prioritized : paths.filter(notBinary);
-  return finalFiles.slice(0, prioritized.length > 0 ? AUDIT_FILE_LIMIT : 5);
+  return {
+    workspaceId: String(repoRow.workspaceId),
+    repositoryId: String(repoRow._id),
+    provider: repoRow.provider,
+  };
 }
 
 /** Paths whose lines should never be treated as auditable source. */
@@ -344,23 +319,6 @@ export function recoverAnchor(
   return { file: best.file, line: best.line, oldCode: best.codeLine, score: best.score };
 }
 
-function normalizeIssues(rawIssues: unknown): AuditIssue[] {
-  if (!Array.isArray(rawIssues)) return [];
-  return rawIssues.map((issue: Record<string, unknown>) => {
-    const oldCode = issue.old_code || issue.oldCode || ((issue.fix as Record<string, unknown>)?.old_code) || ((issue.fix as Record<string, unknown>)?.oldCode);
-    const newCode = issue.new_code || issue.newCode || ((issue.fix as Record<string, unknown>)?.new_code) || ((issue.fix as Record<string, unknown>)?.newCode);
-    const filePath = issue.file_path || issue.file || issue.path;
-    const normalized: AuditIssue = {
-      ...issue,
-      file: filePath != null ? String(filePath) : undefined,
-    };
-    if (oldCode && newCode) {
-      normalized.fix = { old_code: String(oldCode), new_code: String(newCode) };
-    }
-    return normalized;
-  });
-}
-
 export interface RepoAuditResult {
   audit: { _id: unknown; title: string; status: string; priority: string };
   issues: AuditIssue[];
@@ -371,182 +329,86 @@ export interface RepoAuditResult {
   findings: RecordFindingsResult | null;
 }
 
-/** Runs the full repo audit synchronously (protected by user's plan check in the route). */
+/** Runs the full repo audit through the M6 staged engine (protected by user's plan check in the route). */
 export async function runRepoAudit(input: RepoAuditInput): Promise<RepoAuditResult> {
-  const { owner, repo, requestedBranch, gh, onProgress } = input;
+  const { owner, repo, requestedBranch, provider, onProgress } = input;
   const ownerObjectId = new mongoose.Types.ObjectId(input.userId);
 
-  // 1. Resolve target branch
-  const targetBranch = requestedBranch || (await resolveDefaultBranch(owner, repo, gh));
+  // 1. Resolve target branch (provider-agnostic: the adapter knows defaults).
+  const repoInfo = await provider.fetchRepository(owner, repo);
+  const targetBranch = requestedBranch || repoInfo.defaultBranch || "main";
 
-  // 1b. Workspace binding (M4): audits for registered repositories get
-  // workspace/repository/provider/commitSha stamped on so their issues can
-  // feed the long-lived Finding lifecycle.
+  // 1b. Workspace binding (M4/M6): audits for registered repositories get
+  // workspace/repository/provider stamped on so their issues can feed the
+  // long-lived Finding lifecycle.
   const binding = await resolveRepoBinding(input.userId, owner, repo);
-  let commitSha: string | null = null;
-  if (binding) {
-    try {
-      const head = await gh.get<{ sha: string }>(`/repos/${owner}/${repo}/commits/${targetBranch}`);
-      commitSha = head.sha;
-    } catch (err) {
-      logger.warn({ owner, repo, err: (err as Error).message }, "could not resolve audit commitSha");
-    }
-  }
 
-  // 2. Fetch the full tree for that branch
-  await onProgress?.({ stage: "fetching", percent: 15, message: `Fetching file tree (${targetBranch})…` });
-  const treeData = await gh.get<{ tree: { type: string; path: string }[] }>(
-    `/repos/${owner}/${repo}/git/trees/${targetBranch}?recursive=1`,
-  );
-  const allPaths = (treeData.tree || []).filter(f => f.type === "blob").map(f => f.path);
-  const finalFiles = selectAuditableFiles(allPaths);
+  await onProgress?.({ stage: "fetching", percent: 5, message: "Starting staged audit…" });
 
-  if (finalFiles.length === 0) {
-    throw AppError.badRequest("No suitable files found for analysis in this repository.");
-  }
-
-  logger.info(
-    { owner, repo, branch: targetBranch, files: finalFiles.length },
-    "selecting files for audit",
-  );
-
-  // 3. Fetch contents (truncated per file)
-  const chunks: string[] = [];
-  /** path → content actually shown to the AI — used to recover missing anchors. */
-  const fileEvidence = new Map<string, string>();
-  for (let i = 0; i < finalFiles.length; i++) {
-    const path = finalFiles[i];
-    try {
-      const content = await gh.raw(`/repos/${owner}/${repo}/contents/${path}`);
-      const truncated =
-        content.length > FILE_CHAR_LIMIT
-          ? `${content.substring(0, FILE_CHAR_LIMIT)}\n... [truncated]`
-          : content;
-      chunks.push(`\n--- File: ${path} ---\n${truncated}`);
-      fileEvidence.set(path, truncated);
-    } catch (err) {
-      logger.warn({ path, err: (err as Error).message }, "skipped unreadable file during audit");
-    }
-    await onProgress?.({
-      stage: "fetching",
-      percent: 15 + Math.round(((i + 1) / finalFiles.length) * 30),
-      message: `Reading repository files… (${i + 1}/${finalFiles.length})`,
-    });
-  }
-  const repoContent = chunks.join("\n");
-  if (repoContent.length === 0) {
-    throw AppError.badRequest("No readable file content available for analysis in this repository.");
-  }
-
-  // 4. AI analysis — rereouted through the AI gateway (retries + zod gate +
-  // cost tracking). Repository content is untrusted: wrapped in data markers.
-  await onProgress?.({ stage: "analyzing", percent: 55, message: "Running AI analysis…" });
-  const { data: parsed } = await runTask<{ issues?: unknown }>(
-    "repo-audit",
-    {
-      system:
-        "You are an expert security and performance auditor. Analyze the provided repository files and identify real issues. For EVERY issue you MUST output: (1) 'file' — the EXACT relative path copied VERBATIM from the '--- File: <path> ---' markers; never invent, shorten or placeholder it (NO 'Root'/'root'). (2) 'old_code' — a short verbatim excerpt (1–6 lines) copied EXACTLY as it appears in that file showing the problematic code; this is required even when you have no fix. (3) 'new_code' — the corrected code, ONLY when a concrete fix is available. Also provide type (security, performance, accessibility), severity (critical, medium, low), and description. Output valid JSON ONLY with an 'issues' array.",
-      user: `REPOSITORY: ${owner}/${repo}\n\n${untrustedDataBlock(`FILES of ${owner}/${repo} @ ${targetBranch}`, repoContent)}\n\nAnalyze the file data above and provide the audit issues in the requested JSON format.`,
-    },
-    { userId: input.userId },
-  );
-  await onProgress?.({ stage: "verifying", percent: 80, message: "Verifying and persisting results…" });
-
-  const issues = normalizeIssues(parsed?.issues ?? []);
-
-  // Anchor recovery: the model sometimes emits findings with no file hint and
-  // no code excerpts (label-only). The fetched-file evidence we already hold
-  // lets us recover `file` + `old_code` deterministically — token-scanning the
-  // content for quoted identifier(s) in the description (e.g. 'menubtn').
-  for (const issue of issues) {
-    const hinted = resolveFilePath(issue.file ? String(issue.file) : "", allPaths);
-    const hasOldCode = Boolean(issue.fix?.old_code || (issue.old_code as unknown));
-    if (hinted && hasOldCode) continue;
-    const recovered = recoverAnchor(
-      String(issue.description || ""),
-      hinted ?? (issue.file ? String(issue.file) : null),
-      fileEvidence,
-    );
-    if (!recovered) continue;
-    if (!hasOldCode) (issue as { old_code?: string }).old_code = recovered.oldCode;
-    if (!hinted) issue.file = recovered.file;
-    logger.info(
-      { owner, repo, recoveredFile: recovered.file, line: recovered.line, score: recovered.score },
-      "recovered missing anchor for audit issue",
-    );
-  }
-
-  // 5. Enrich issues once: file resolution (the AI's hint is checked against
-  // the REAL tree we fetched — a bogus hint like "Root" must never be
-  // persisted), fingerprint (M4), and a best-effort line number.
-  const enriched = issues.map(issue => {
-    const resolvedFile = resolveFilePath(issue.file ? String(issue.file) : "", allPaths);
-    const oldCode = issue.fix?.old_code || (issue.old_code as string) || null;
-    let lineStart: number | null = null;
-    if (resolvedFile && oldCode) {
-      const content = fileEvidence.get(resolvedFile);
-      if (content) {
-        const loc = locateCode(content, oldCode);
-        // Only exact anchors become lineStart — a whitespace-normalized
-        // position is not precise enough to display.
-        if (loc?.exact) lineStart = loc.line;
-      }
-    }
-    return {
-      issue,
-      resolvedFile,
-      oldCode,
-      lineStart,
-      fingerprint: computeFingerprint({
-        filePath: resolvedFile,
-        issueType: issue.type ?? null,
-        code: oldCode,
-        description: String(issue.description || ""),
-      }),
-    };
+  // 2. Staged engine: discovery → classify → dependencies → secrets → static
+  // → heuristics → ai-chunks → validation → fingerprinting (audit-engine.md).
+  const engine = await runStagedAudit({
+    owner,
+    repo,
+    branch: targetBranch,
+    provider,
+    userId: input.userId,
+    onProgress,
   });
 
-  // 5b. Persist the audit (owned by the requesting user; workspace-bound when
-  // the repository is registered in one of the user's workspaces).
+  // 3. Persist: fingerprint each finding ONCE with the same formula the engine
+  // used internally so Finding/findingId lookups line up exactly. Repo-level
+  // heuristics (".repo" pseudo-path) anchor to owner/repo instead.
   await onProgress?.({ stage: "verifying", percent: 90, message: "Saving audit results…" });
+  const enriched = engine.findings.map(f => {
+    const persistPath = f.filePath === ".repo" ? `${owner}/${repo}` : f.filePath;
+    const fingerprint = computeFingerprint({
+      filePath: persistPath,
+      issueType: f.category,
+      code: f.excerpt ?? null,
+      description: f.description,
+    });
+    return { finding: f, persistPath, fingerprint };
+  });
+
   const audit = await createAudit({
     userId: ownerObjectId,
     title: `Audit: ${repo}`,
-    description: `Deep AI audit for ${owner}/${repo} using dynamic file discovery.`,
+    description: `Staged audit for ${owner}/${repo} @ ${targetBranch} — ${engine.scanSummary.filesDiscovered} files discovered, ${engine.findings.length} findings.`,
     status: "completed",
-    priority: issues.some(i => i.severity === "critical") ? "critical" : "medium",
+    priority: engine.findings.some(f => f.severity === "critical") ? "critical" : "medium",
     scope: "Global Repository Scan",
     branch: targetBranch,
+    stages: engine.stages,
+    scanSummary: engine.scanSummary,
     ...(binding
       ? {
           workspaceId: new mongoose.Types.ObjectId(binding.workspaceId),
           repositoryId: new mongoose.Types.ObjectId(binding.repositoryId),
-          provider: "github" as const,
-          commitSha,
+          provider: binding.provider,
+          commitSha: engine.headSha,
           auditType: "repo_full" as const,
         }
       : {}),
   });
 
-  // 5c. Findings lifecycle (M4): upsert the run's issues into the long-lived
+  // 3b. Findings lifecycle (M4): upsert the run's findings into the long-lived
   // Finding collection — dedupe on insert, reopen on regression. Unbound
   // (legacy) audits keep their user-scoped shape with no Finding writes.
   let findings: RecordFindingsResult | null = null;
   const findingIdMap = new Map<string, string>();
   if (binding) {
-    const rawFindings: RawFinding[] = enriched
-      .filter(e => e.resolvedFile)
-      .map(e => ({
-        category: categorizeIssueType(e.issue.type),
-        severity: normalizeSeverity(e.issue.severity),
-        filePath: e.resolvedFile!,
-        lineStart: e.lineStart,
-        lineEnd: e.lineStart,
-        excerpt: e.oldCode,
-        description: String(e.issue.description || "Point of interest detected"),
-        recommendation: e.issue.fix?.new_code ? String(e.issue.fix.new_code) : null,
-        ruleId: null,
-      }));
+    const rawFindings: RawFinding[] = enriched.map(e => ({
+      category: e.finding.category,
+      severity: normalizeSeverity(e.finding.severity),
+      filePath: e.persistPath,
+      lineStart: e.finding.lineStart,
+      lineEnd: e.finding.lineEnd,
+      excerpt: e.finding.excerpt,
+      description: e.finding.description,
+      recommendation: e.finding.recommendation,
+      ruleId: e.finding.ruleId,
+    }));
     if (rawFindings.length > 0) {
       findings = await recordFindingsForAudit({
         workspaceId: binding.workspaceId,
@@ -570,20 +432,21 @@ export async function runRepoAudit(input: RepoAuditInput): Promise<RepoAuditResu
     }
   }
 
+  // 4. AuditItems — the report's rows (A-09: finally readable via UI).
   const itemIds: string[] = [];
   for (const e of enriched) {
     const findingId = findingIdMap.get(e.fingerprint);
     const item = await createAuditItem({
       auditId: audit._id,
       userId: ownerObjectId,
-      label: String(e.issue.description || "Point of interest detected"),
-      type: String(e.issue.type || "security"),
-      value: e.resolvedFile ?? "",
-      severity: normalizeSeverity(e.issue.severity),
-      old_code: e.issue.fix?.old_code || (e.issue.old_code as string),
-      new_code: e.issue.fix?.new_code || (e.issue.new_code as string),
+      label: e.finding.description,
+      type: e.finding.category,
+      value: e.persistPath,
+      severity: normalizeSeverity(e.finding.severity),
+      old_code: e.finding.excerpt ?? undefined,
+      new_code: e.finding.recommendation ?? undefined,
       complianceStatus: "non_compliant",
-      auditorNotes: `Rank: ${e.issue.severity}. Recommendation: ${e.issue.fix?.new_code ? "Apply suggested fix" : "Manual review required"}`,
+      auditorNotes: `Rule: ${e.finding.ruleId} (source: ${e.finding.source}, confidence: ${e.finding.confidence.toFixed(2)})`,
       fingerprint: e.fingerprint,
       ...(findingId ? { findingId: new mongoose.Types.ObjectId(findingId) } : {}),
     });
@@ -592,7 +455,13 @@ export async function runRepoAudit(input: RepoAuditInput): Promise<RepoAuditResu
 
   return {
     audit: audit as unknown as { _id: unknown; title: string; status: string; priority: string },
-    issues,
+    issues: engine.findings.map(f => ({
+      type: f.category,
+      severity: f.severity,
+      description: f.description,
+      file: f.filePath,
+      ...(f.recommendation ? { fix: { old_code: f.excerpt ?? "", new_code: f.recommendation } } : {}),
+    })),
     auditId: String(audit._id),
     itemIds,
     branch: targetBranch,

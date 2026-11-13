@@ -123,6 +123,21 @@ export interface PullRequestSpec {
   draft?: boolean;
 }
 
+/** One entry of a recursive tree listing (audit discovery, M6). */
+export interface ScmTreeEntry {
+  path: string;
+  type: "file" | "dir";
+  size: number | null;
+  sha: string | null;
+}
+
+export interface ScmTree {
+  entries: ScmTreeEntry[];
+  /** true when the provider or the maxEntries budget cut the listing short. */
+  truncated: boolean;
+  headSha: string | null;
+}
+
 export type CapabilityKey =
   | "listPullRequests.allAuthors" // non-author-restricted PR listing
   | "listPullRequests.stateMerged"
@@ -136,7 +151,8 @@ export type CapabilityKey =
   | "fileContent.rawAtRef"
   | "branch.create"
   | "commit.multiFile"
-  | "repos.listPaginated";
+  | "repos.listPaginated"
+  | "tree.listRecursive"; // recursive tree listing (audit discovery stage)
 
 export interface ListPullRequestsFilter {
   state?: "open" | "closed" | "all";
@@ -166,6 +182,17 @@ export interface SourceControlProvider {
   // Branches & content
   listBranches(owner: string, repo: string, opts?: { page?: number; perPage?: number }): AsyncGenerator<ScmBranch>;
   fetchFileContent(owner: string, repo: string, path: string, ref?: string): Promise<string | null>;
+  /**
+   * Recursive tree listing for the audit discovery stage (M6). Implementations
+   * budget `maxEntries` files/dirs and report `truncated` when the provider or
+   * the budget cut the walk short — audits degrade gracefully on mega-repos.
+   */
+  listTree(
+    owner: string,
+    repo: string,
+    ref?: string,
+    opts?: { maxEntries?: number },
+  ): Promise<ScmTree>;
 
   // Pull requests
   listPullRequests(

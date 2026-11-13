@@ -340,6 +340,51 @@ describe("GitHubProvider contract", () => {
     expect(pr.state).toBe("open");
   });
 
+  it("listTree: recursive listing maps blob/tree nodes and reports truncation", async () => {
+    const { transport, calls } = fakeTransport(call => {
+      expect(call.path).toBe("/repos/octocat/hello-world/git/trees/main?recursive=1");
+      return {
+        sha: "head-sha-1",
+        truncated: false,
+        tree: [
+          { path: "src", type: "tree", sha: "dir-sha" },
+          { path: "src/index.ts", type: "blob", size: 1024, sha: "file-sha" },
+          { path: "README.md", type: "blob", size: 80, sha: "readme-sha" },
+        ],
+      };
+    });
+    const provider = new GitHubProvider(transport);
+    const tree = await provider.listTree("octocat", "hello-world", "main");
+    expect(tree.headSha).toBe("head-sha-1");
+    expect(tree.truncated).toBe(false);
+    expect(tree.entries).toHaveLength(3);
+    expect(tree.entries[0]).toMatchObject({ path: "src", type: "dir", sha: "dir-sha" });
+    expect(tree.entries[1]).toMatchObject({ path: "src/index.ts", type: "file", size: 1024 });
+
+    // maxEntries budget cuts the listing and flags truncation.
+    const budget = fakeTransport(() => ({
+      sha: "s",
+      tree: Array.from({ length: 5 }, (_, i) => ({ path: `f${i}.ts`, type: "blob" })),
+    }));
+    const budgetTree = await new GitHubProvider(budget.transport).listTree(
+      "octocat", "hello-world", "main", { maxEntries: 3 },
+    );
+    expect(budgetTree.entries).toHaveLength(3);
+    expect(budgetTree.truncated).toBe(true);
+    expect(calls.length).toBe(1);
+  });
+
+  it("listTree: provider-truncated flag propagates", async () => {
+    const { transport } = fakeTransport(() => ({
+      sha: "s",
+      truncated: true,
+      tree: [{ path: "a.ts", type: "blob" }],
+    }));
+    const provider = new GitHubProvider(transport);
+    const tree = await provider.listTree("octocat", "hello-world", "main");
+    expect(tree.truncated).toBe(true);
+  });
+
   it("capability set matches the GitHub column of the capability matrix", () => {
     const { transport } = fakeTransport(() => []);
     const provider = new GitHubProvider(transport);

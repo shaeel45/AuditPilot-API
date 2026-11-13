@@ -53,17 +53,13 @@ async function ownAuditOr404(id: string, req: Request) {
   return assertOwnership(audit, req.user!, "Audit") as AuditDocument;
 }
 
-// === Repo deep audit (job-based — worker handles the long-running work) ===
-
-auditsRouter.post("/repos/:owner/:repo/audit", requireAuth, async (req: Request, res: Response) => {
-  const owner = String(req.params.owner);
-  const repo = String(req.params.repo);
-  const { branch: requestedBranch } = (req.body ?? {}) as { branch?: string };
-  const user = req.user!;
-
-  // Truthful gate (M5): deep audits run with the caller's GitHub identity.
-  // A (owner, name) mirror that only exists as a Bitbucket repo can't be
-  // served by this identity — say so instead of 404-fumbling downstream.
+/**
+ * Fix flows (branch/commit/PR) still run with the caller's GitHub identity
+ * (documented M6 decision — Bitbucket remediation arrives with the
+ * provider-agnostic fix engine). A mirror that only exists as a Bitbucket
+ * repo gets a truthful 400 instead of GitHub 404-fumbling downstream.
+ */
+async function rejectBitbucketFix(owner: string, repo: string, res: Response): Promise<Response | undefined> {
   const bbMirror = await Repository.findOne({
     provider: "bitbucket",
     "ownerLabels.account": owner,
@@ -75,9 +71,22 @@ auditsRouter.post("/repos/:owner/:repo/audit", requireAuth, async (req: Request,
   if (bbMirror) {
     return res.status(400).json({
       message:
-        "Deep audits currently run with your GitHub identity — Bitbucket audit runs arrive with the staged audit engine (M6).",
+        "Fix flows run with your GitHub identity for now — Bitbucket remediation arrives with the provider-agnostic fix engine.",
     });
   }
+  return undefined;
+}
+
+// === Repo deep audit (job-based — worker handles the long-running work) ===
+
+auditsRouter.post("/repos/:owner/:repo/audit", requireAuth, async (req: Request, res: Response) => {
+  const owner = String(req.params.owner);
+  const repo = String(req.params.repo);
+  const { branch: requestedBranch } = (req.body ?? {}) as { branch?: string };
+  const user = req.user!;
+
+  // M6: audits are provider-agnostic — the worker resolves the repository's
+  // workspace connection (GitHub or Bitbucket) and the staged engine adapts.
 
   // Usage reservation (atomic conditional $inc — racing requests can never
   // over-consume the plan's monthly slot). The worker REFUNDS it if the job
@@ -144,6 +153,9 @@ auditsRouter.get("/audits/:id/fix-preview", requireAuth, async (req, res) => {
     const targetBranch =
       String(req.query.branch ?? "") || (audit as { branch?: string }).branch || "main";
 
+    const blocked = await rejectBitbucketFix(owner, repo, res);
+    if (blocked) return blocked;
+
     const preview = await buildFixPreview({
       owner,
       repo,
@@ -173,6 +185,8 @@ auditsRouter.post("/repos/:owner/:repo/fix-contents", requireAuth, async (req: R
     if (!files || Object.keys(files).length === 0 || typeof targetBranch !== "string") {
       throw AppError.badRequest("files (path → content map) and targetBranch are required");
     }
+    const blocked = await rejectBitbucketFix(owner, repo, res);
+    if (blocked) return blocked;
     const result = await applyEditedContentsAndCreatePR({
       owner,
       repo,
@@ -300,6 +314,8 @@ auditsRouter.post("/repos/:owner/:repo/fix", requireAuth, async (req: Request, r
     if (!Array.isArray(issues) || typeof targetBranch !== "string") {
       throw AppError.badRequest("issues (array) and targetBranch are required");
     }
+    const blocked = await rejectBitbucketFix(owner, repo, res);
+    if (blocked) return blocked;
     const result = await applyFixesAndCreatePR({
       owner,
       repo,

@@ -14,6 +14,8 @@ import type {
   ScmPullRequestSummary,
   ScmRepository,
   ScmReviewComment,
+  ScmTree,
+  ScmTreeEntry,
   SourceControlProvider,
   CapabilityKey,
   ScmTransport,
@@ -279,6 +281,38 @@ export class GitHubProvider implements SourceControlProvider {
       if (err instanceof GitHubApiError && err.status === 404) return null;
       throw err;
     }
+  }
+
+  async listTree(
+    owner: string,
+    repo: string,
+    ref?: string,
+    opts?: { maxEntries?: number },
+  ): Promise<ScmTree> {
+    const safeRef = validateRef(ref) || (await this.defaultBranchOf(owner, repo));
+    if (!safeRef) throw AppError.badRequest("unable to resolve a ref for the tree request");
+    const maxEntries = opts?.maxEntries ?? 100_000;
+    const data = await this.transport.get<{
+      sha?: string;
+      truncated?: boolean;
+      tree?: Array<{ path?: string; type?: string; size?: number | null; sha?: string | null }>;
+    }>(`/repos/${seg(owner, "owner")}/${seg(repo, "repo")}/git/trees/${safeRef}?recursive=1`);
+    const entries: ScmTreeEntry[] = [];
+    let truncated = data.truncated === true;
+    for (const node of data.tree ?? []) {
+      if (!node.path) continue;
+      if (entries.length >= maxEntries) {
+        truncated = true;
+        break;
+      }
+      entries.push({
+        path: node.path,
+        type: node.type === "tree" ? "dir" : "file",
+        size: typeof node.size === "number" ? node.size : null,
+        sha: typeof node.sha === "string" ? node.sha : null,
+      });
+    }
+    return { entries, truncated, headSha: typeof data.sha === "string" ? data.sha : null };
   }
 
   // === Pull requests ===
