@@ -5,6 +5,7 @@ import { Report } from "../../models/Report";
 import { Repository } from "../../models/Repository";
 import { WorkspaceMember } from "../../models/WorkspaceMember";
 import { Finding } from "../../models/Finding";
+import { PullRequest } from "../../models/PullRequest";
 import { GitHubClient, GitHubApiError } from "../../integrations/github/client";
 import type { SourceControlProvider } from "../../integrations/source-control/types";
 import { logger } from "../../config/logger";
@@ -12,6 +13,7 @@ import { AppError } from "../../middleware/errorHandler";
 import { computeFingerprint } from "../findings/fingerprint";
 import { recordFindingsForAudit, type RawFinding, type RecordFindingsResult } from "../findings/service";
 import { runStagedAudit } from "./engine/pipeline";
+import { contentRuleById } from "./engine/scanners";
 
 // --- CRUD (thin wrappers; ownership filtering is enforced by callers) ---
 
@@ -526,6 +528,207 @@ export async function checkBranchExists(owner: string, repo: string, ref: string
   return refData.object.sha;
 }
 
+// --- M7 safe-remediation helpers --------------------------------------------
+
+/**
+ * Branch-protection state via `GET …/branches/{ref}/protection`:
+ * 200 → protected; 403 → protected but the token lacks admin rights to read
+ * the payload (GitHub's real behavior); 404 → unprotected; anything else
+ * (network oddities) → unknown. The fix flow NEVER bypasses protection — a
+ * protected target branch is fine (PRs are the write path) and a 403 on any
+ * mutation is surfaced as an explicit denial instead of a raw 500.
+ */
+export async function describeBranchProtection(owner: string, repo: string, ref: string, gh: GitHubClient): Promise<BranchProtectionState> {
+  try {
+    await gh.get(`/repos/${owner}/${repo}/branches/${encodeURIComponent(ref)}/protection`);
+    return "protected";
+  } catch (err) {
+    if (err instanceof GitHubApiError) {
+      if (err.status === 403) return "protected";
+      if (err.status === 404) return "unprotected";
+    }
+    logger.debug({ err: (err as Error).message }, "branch protection lookup inconclusive");
+    return "unknown";
+  }
+}
+
+function headShaInfo(current: string, audited?: string | null): HeadShaInfo {
+  const auditedSha = audited?.trim() || null;
+  return { audited: auditedSha, current, stale: !!auditedSha && auditedSha !== current };
+}
+
+function isForbiddenWrite(err: unknown): err is GitHubApiError {
+  return err instanceof GitHubApiError && err.status === 403;
+}
+
+/** Explicit denial path (M7): GitHub refused a mutation — say WHY, plainly. */
+function deniedByProtection(err: unknown, action: string): AppError {
+  const detail = err instanceof Error ? err.message : "unknown GitHub error";
+  return AppError.badRequest(
+    `Denied by branch protection or repository rules while trying to ${action}: ${detail}. ` +
+      "AuditPilot never bypasses branch protection — adjust the rules or apply this fix manually.",
+  );
+}
+
+/**
+ * `Rule: <id> (source: <scanner|ai>, confidence: 0.95)` → parsed ref, or null.
+ * This is the string the M6 engine stamps on every AuditItem, so parsing it
+ * (instead of adding a column) keeps one source of truth.
+ */
+export function parseAuditorRule(notes: string | null | undefined): { ruleId: string; source: string } | null {
+  const m = /Rule:\s*([A-Za-z0-9._-]+)\s*\(source:\s*([a-z]+)\s*[,)]/.exec(notes ?? "");
+  return m ? { ruleId: m[1], source: m[2] } : null;
+}
+
+function issueFilePath(issue: AuditIssue): string | null {
+  return (
+    (typeof issue.file === "string" ? issue.file : null) ||
+    (typeof issue.file_path === "string" ? issue.file_path : null) ||
+    (typeof issue.path === "string" ? issue.path : null) ||
+    (typeof issue.value === "string" ? issue.value : null) ||
+    null
+  );
+}
+
+/** Fresh RegExp per test — registry rules are /g and carry lastIndex state. */
+function ruleStillPresent(ruleId: string, content: string): boolean {
+  const rule = contentRuleById(ruleId);
+  if (!rule) return false;
+  const re = new RegExp(rule.pattern.source, rule.pattern.flags);
+  re.lastIndex = 0;
+  try {
+    return re.test(content);
+  } catch {
+    return false;
+  }
+}
+
+export function summarizeVerification(rows: FixVerificationRow[]): FixVerification {
+  const checked = rows.length;
+  const confirmed = rows.filter(r => r.status === "verified").length;
+  const stillPresent = rows.filter(r => r.status === "still-present").length;
+  const manual = rows.filter(r => r.status === "manual").length;
+  // No rows → manual (nothing was checkable). Any still-present row → the fix
+  // is applied but the rule evidence says the pattern survived → partial.
+  const status: FixVerification["status"] =
+    checked === 0 ? "manual" : stillPresent > 0 ? "partial" : manual > 0 ? "manual" : "verified";
+  return { status, checked, confirmed, stillPresent, manual, rows: rows.slice(0, 50) };
+}
+
+/** Item identity for finding linkage — tolerant, never throws. */
+async function itemIdentity(itemId: string): Promise<{ fingerprint?: string | null; findingId?: string | null }> {
+  if (!mongoose.isValidObjectId(itemId)) return {};
+  try {
+    const item = (await AuditItem.findById(itemId)
+      .select("fingerprint findingId")
+      .lean()) as AuditItemDocument | null;
+    if (!item) return {};
+    return { fingerprint: item.fingerprint ?? null, findingId: item.findingId ? String(item.findingId) : null };
+  } catch (err) {
+    logger.debug({ err: (err as Error).message }, "fix linkage: audit item lookup failed");
+    return {};
+  }
+}
+
+/**
+ * M7 finding linkage (best-effort, runs AFTER the PR exists — a linkage
+ * failure must never fail a fix the user already approved):
+ * 1. resolve the GitHub repository mirror by owner/repo;
+ * 2. upsert a PullRequest row (the mirror every workspace surface reads);
+ * 3. move matching Findings open→in_progress (never downgrading fixed/
+ *    ignored/accepted_risk) and link the PR row into relatedPullRequests.
+ */
+export async function linkFixPrToFindings(input: {
+  owner: string;
+  repo: string;
+  prNumber: number;
+  prUrl: string;
+  branch: string;
+  baseBranch: string;
+  title: string;
+  identities: Array<{ fingerprint?: string | null; findingId?: string | null }>;
+}): Promise<FixFindingLinkage | null> {
+  const candidates = input.identities.filter(i => !!i.fingerprint || !!i.findingId);
+  if (candidates.length === 0) return null;
+
+  const mirror = await Repository.findOne({
+    provider: "github",
+    "ownerLabels.account": input.owner,
+    name: input.repo,
+    syncState: { $ne: "removed" },
+  })
+    .select("_id workspaceId")
+    .lean();
+  if (!mirror) return null;
+
+  const fps = Array.from(new Set(candidates.map(c => c.fingerprint).filter((f): f is string => !!f)));
+  const findingIds = Array.from(
+    new Set(candidates.map(c => c.findingId).filter((f): f is string => !!f && mongoose.isValidObjectId(f))),
+  ).map(id => new mongoose.Types.ObjectId(id));
+  const orClause = [
+    ...(fps.length ? [{ fingerprint: { $in: fps } }] : []),
+    ...(findingIds.length ? [{ _id: { $in: findingIds } }] : []),
+  ];
+  if (orClause.length === 0) return { attempted: candidates.length, linked: 0, repositoryId: String(mirror._id) };
+
+  const docs = (await Finding.find({ repositoryId: mirror._id, $or: orClause })
+    .select("_id status")
+    .lean()) as unknown as Array<{ _id: mongoose.Types.ObjectId; status: string }>;
+  if (docs.length === 0) return { attempted: candidates.length, linked: 0, repositoryId: String(mirror._id) };
+
+  const prRow = await PullRequest.findOneAndUpdate(
+    { repositoryId: mirror._id, provider: "github", number: input.prNumber },
+    {
+      $setOnInsert: {
+        workspaceId: mirror.workspaceId,
+        repositoryId: mirror._id,
+        provider: "github",
+        number: input.prNumber,
+        title: input.title,
+        author: { login: "auditpilot" },
+        sourceBranch: input.branch,
+        destinationBranch: input.baseBranch,
+        state: "open",
+        isDraft: false,
+        url: input.prUrl,
+      },
+    },
+    { upsert: true, returnDocument: "after", setDefaultsOnInsert: true },
+  );
+
+  const allIds = docs.map(d => d._id);
+  const stillOpenIds = docs.filter(d => d.status === "open" || d.status === "reopened").map(d => d._id);
+
+  // Open/reopened → in_progress (a fix is being reviewed); others keep their
+  // lifecycle but still get the PR link.
+  if (stillOpenIds.length) {
+    await Finding.bulkWrite([
+      {
+        updateMany: {
+          filter: { _id: { $in: stillOpenIds } },
+          update: {
+            $set: { status: "in_progress" },
+            $addToSet: { relatedPullRequests: prRow._id },
+          },
+        },
+      },
+    ]);
+  }
+  await Finding.bulkWrite([
+    {
+      updateMany: {
+        filter: { _id: { $in: allIds }, status: { $nin: ["open", "reopened"] } },
+        update: { $addToSet: { relatedPullRequests: prRow._id } },
+      },
+    },
+  ]);
+
+  // After both writes every matched doc carries the PR link; the count is
+  // findings-linked, not mutations-performed ($addToSet is idempotent).
+  return { attempted: candidates.length, linked: docs.length, repositoryId: String(mirror._id) };
+}
+
+
 /**
  * Derives the fix-branch suffix from a PR title so the branch itself is
  * descriptive (`auditpilot-fix-security-patch-for-voting` instead of
@@ -580,14 +783,51 @@ export interface ApplyFixInput {
   title?: string;
   /** PR description composed in the review UI; falls back to a stats summary. */
   description?: string;
+  /** The commit the audit ran against — enables M7 stale-head detection. */
+  auditedCommitSha?: string | null;
   gh: GitHubClient;
 }
 
-export interface ApplyFixResult {
-  prUrl: string;
-  prNumber: number;
-  branch: string;
-  modifiedFiles: number;
+export type BranchProtectionState = "protected" | "unprotected" | "unknown";
+
+export interface HeadShaInfo {
+  /** Commit the audit was produced from (null when unknown). */
+  audited: string | null;
+  /** Branch head right now. */
+  current: string;
+  /** True when the branch moved since the audit — anchors are still
+   * revalidated per-file, but the user deserves the warning. */
+  stale: boolean;
+}
+
+export type VerificationStatus = "verified" | "still-present" | "manual";
+
+export interface FixVerificationRow {
+  file: string;
+  ruleId: string | null;
+  status: VerificationStatus;
+  reason?: string;
+}
+
+/**
+ * M7 verification evidence. `status` only reads "verified" when every
+ * re-checkable rule was re-run against the PATCHED file text and no longer
+ * matches; anything else is honestly partial or manual.
+ */
+export interface FixVerification {
+  status: "verified" | "partial" | "manual";
+  checked: number;
+  confirmed: number;
+  stillPresent: number;
+  manual: number;
+  rows: FixVerificationRow[];
+}
+
+/** M7 finding linkage — null when the payload carried no item identity. */
+export interface FixFindingLinkage {
+  attempted: number;
+  linked: number;
+  repositoryId: string | null;
 }
 
 export interface ApplyFixResult {
@@ -596,8 +836,15 @@ export interface ApplyFixResult {
   branch: string;
   modifiedFiles: number;
   appliedIssues: number;
-  /** Issues that could not be anchored to a file, with reasons. */
+  /** Issues that could not be anchored to a file, with reasons (A-25). */
   skipped: Array<{ file: string; reason: string }>;
+  /** True when ANY issue/file was skipped or verification found leftovers. */
+  partial: boolean;
+  headSha: HeadShaInfo;
+  targetBranchProtection: BranchProtectionState;
+  verification: FixVerification;
+  /** null = no item identity in the payload / no repository mirror. */
+  findingsLinked: number | null;
 }
 
 /** Bounded snapshot of current file content for the review UI. */
@@ -609,6 +856,8 @@ export interface FixPreviewResult {
   branch: string;
   /** path → bounded current content. */
   files: Record<string, { content: string; truncated: boolean; totalLines: number }>;
+  /** M7 stale detection — omitted only when the head SHA is unknowable. */
+  headSha?: HeadShaInfo;
   items: Array<{
     itemId: string;
     label: string;
@@ -634,9 +883,19 @@ export async function buildFixPreview(input: {
   auditId: string;
   targetBranch: string;
   items: Array<Record<string, unknown>>;
+  /** The commit the audit ran against — enables M7 stale-head detection. */
+  auditedCommitSha?: string | null;
   gh: GitHubClient;
 }): Promise<FixPreviewResult> {
   const { owner, repo, auditId, targetBranch, items, gh } = input;
+
+  let headSha: HeadShaInfo | undefined;
+  try {
+    const currentSha = await checkBranchExists(owner, repo, targetBranch, gh);
+    headSha = headShaInfo(currentSha, input.auditedCommitSha);
+  } catch (err) {
+    logger.debug({ err: (err as Error).message }, "fix preview: head SHA lookup failed — stale state unknown");
+  }
 
   // Repo tree ONCE — used to validate/repair the AI's file hints so a bogus
   // hint ("Root", a bare basename…) never gets treated as a real path.
@@ -699,6 +958,7 @@ export async function buildFixPreview(input: {
     auditId,
     branch: targetBranch,
     files,
+    ...(headSha ? { headSha } : {}),
     items: items.map(item => {
       const filePath = fileToPath(item);
       const label = typeof item.label === "string" ? item.label : "Issue";
@@ -739,14 +999,28 @@ export async function applyFixesAndCreatePR(input: ApplyFixInput): Promise<Apply
 
   const baseSha = await checkBranchExists(owner, repo, targetBranch, gh);
 
+  // M7 stale-head detection: anchors are revalidated per file below no matter
+  // what — the flag just tells the user (and the PR body) the branch moved
+  // since the audit produced these findings.
+  const headSha = headShaInfo(baseSha, input.auditedCommitSha);
+  // M7 protected-branch respect: the target branch is only ever the PR BASE —
+  // commits land on a fresh auditpilot-fix branch. The state is surfaced
+  // honestly, and any GitHub refusal becomes an explicit denial.
+  const protection = await describeBranchProtection(owner, repo, targetBranch, gh);
+
   // Branch is named AFTER the PR title so every GitHub side-tab is readable
   // (`auditpilot-fix-<slug(title)>` instead of a timestamp).
   const prTitle = title?.trim() || "AuditPilot: Fix security and performance issues";
   const newBranchName = await uniqueFixBranchName(owner, repo, prTitle, gh);
-  await gh.post(`/repos/${owner}/${repo}/git/refs`, {
-    ref: `refs/heads/${newBranchName}`,
-    sha: baseSha,
-  });
+  try {
+    await gh.post(`/repos/${owner}/${repo}/git/refs`, {
+      ref: `refs/heads/${newBranchName}`,
+      sha: baseSha,
+    });
+  } catch (err) {
+    if (isForbiddenWrite(err)) throw deniedByProtection(err, `create the fix branch "${newBranchName}"`);
+    throw err;
+  }
 
   // Group issues by file: read each file ONCE, apply all its substitutions
   // cumulatively, then make a SINGLE commit per changed file (instead of one
@@ -754,12 +1028,18 @@ export async function applyFixesAndCreatePR(input: ApplyFixInput): Promise<Apply
   const perFile = new Map<string, { content: string; sha: string }>();
   const changed = new Set<string>();
   const skipped: Array<{ file: string; reason: string }> = [];
+  /** Issues that actually landed — feeds verification + finding linkage. */
+  const applied: Array<{
+    file: string;
+    ruleId: string | null;
+    fingerprint?: string | null;
+    findingId?: string | null;
+  }> = [];
 
   for (const issue of issues) {
     const oldCode = issue.fix?.old_code || (issue.old_code as string);
     const newCode = issue.fix?.new_code || (issue.new_code as string);
-    const filePath =
-      (issue.file as string) || (issue.file_path as string) || (issue.path as string) || (issue.value as string);
+    const filePath = issueFilePath(issue);
     if (!oldCode || !newCode || !filePath) {
       skipped.push({ file: filePath || "?", reason: "incomplete fix data — missing old/new code or file path" });
       continue;
@@ -792,9 +1072,19 @@ export async function applyFixesAndCreatePR(input: ApplyFixInput): Promise<Apply
     }
     ctx.content = next;
     changed.add(filePath);
+
+    const parsed = parseAuditorRule((issue.auditorNotes as string) ?? null);
+    const fromItem = issue.itemId ? await itemIdentity(String(issue.itemId)) : {};
+    applied.push({
+      file: filePath,
+      ruleId: (typeof issue.ruleId === "string" ? issue.ruleId : null) ?? parsed?.ruleId ?? null,
+      fingerprint: typeof issue.fingerprint === "string" ? issue.fingerprint : fromItem.fingerprint ?? null,
+      findingId: typeof issue.findingId === "string" ? issue.findingId : fromItem.findingId ?? null,
+    });
   }
 
   let modifiedFilesCount = 0;
+  const committedFiles = new Set<string>();
   for (const filePath of Array.from(changed)) {
     const ctx = perFile.get(filePath)!;
     try {
@@ -805,7 +1095,9 @@ export async function applyFixesAndCreatePR(input: ApplyFixInput): Promise<Apply
         branch: newBranchName,
       });
       modifiedFilesCount++;
+      committedFiles.add(filePath);
     } catch (err) {
+      if (isForbiddenWrite(err)) throw deniedByProtection(err, `commit to "${newBranchName}"`);
       skipped.push({ file: filePath, reason: `commit failed: ${(err as Error).message}` });
     }
   }
@@ -818,24 +1110,86 @@ export async function applyFixesAndCreatePR(input: ApplyFixInput): Promise<Apply
     );
   }
 
+  // M7 verification: re-run each applied scanner rule against the PATCHED
+  // file text. AI/OSV/heuristics findings have no deterministic pattern to
+  // re-check and are honestly marked manual — never silently "verified".
+  const verificationRows: FixVerificationRow[] = applied.map(a => {
+    if (a.ruleId && contentRuleById(a.ruleId)) {
+      const finalContent = perFile.get(a.file)?.content ?? "";
+      return ruleStillPresent(a.ruleId, finalContent)
+        ? {
+            file: a.file,
+            ruleId: a.ruleId,
+            status: "still-present",
+            reason: "the rule pattern still appears in the patched file — inspect before merging",
+          }
+        : { file: a.file, ruleId: a.ruleId, status: "verified" };
+    }
+    return {
+      file: a.file,
+      ruleId: a.ruleId,
+      status: "manual",
+      reason: a.ruleId ? "rule is not re-verifiable against file text" : "no deterministic rule recorded for this issue",
+    };
+  });
+  const verification = summarizeVerification(verificationRows);
+
   const stats = [
     `**Applied:** ${appliedIssues} issue(s) across ${modifiedFilesCount} file(s)`,
     ...(skipped.length
       ? ["", `**Skipped (${skipped.length}):**`, ...skipped.slice(0, 15).map(s => `- \`${s.file}\` — ${s.reason}`)]
       : []),
+    "",
+    `**Verification:** ${verification.confirmed}/${verification.checked} applied fixes re-checked against the patched files`,
+    ...(verification.stillPresent
+      ? [
+          `⚠ ${verification.stillPresent} fix(es) did NOT clear their rule — the pattern is still present:`,
+          ...verification.rows
+            .filter(r => r.status === "still-present")
+            .slice(0, 15)
+            .map(r => `- \`${r.file}\` (${r.ruleId}) — ${r.reason}`),
+        ]
+      : []),
+    ...(verification.manual ? [`ℹ ${verification.manual} fix(es) need manual review (no deterministic re-check available).`] : []),
+    ...(headSha.stale ? [`⚠ The branch moved since the audit (\`${input.auditedCommitSha}\` → \`${headSha.current}\`); every anchor was revalidated at apply time.`] : []),
+    ...(protection === "protected" ? [`ℹ Target branch \`${targetBranch}\` is protected — merge requires review, as intended.`] : []),
   ];
-  const createdPR = await gh.post<{ html_url: string; number: number }>(`/repos/${owner}/${repo}/pulls`, {
-    title: prTitle,
-    body: [
-      description?.trim() || "This PR applies automated fixes for issues identified during the AI audit.",
-      "",
-      "---",
-      "",
-      ...stats,
-    ].join("\n"),
-    head: newBranchName,
-    base: targetBranch,
-  });
+  let createdPR: { html_url: string; number: number };
+  try {
+    createdPR = await gh.post<{ html_url: string; number: number }>(`/repos/${owner}/${repo}/pulls`, {
+      title: prTitle,
+      body: [
+        description?.trim() || "This PR applies automated fixes for issues identified during the AI audit.",
+        "",
+        "---",
+        "",
+        ...stats,
+      ].join("\n"),
+      head: newBranchName,
+      base: targetBranch,
+    });
+  } catch (err) {
+    if (isForbiddenWrite(err)) throw deniedByProtection(err, "open the pull request");
+    throw err;
+  }
+
+  // M7 finding linkage — strictly after the PR exists; failure never fails
+  // the fix the user already approved.
+  let linkage: FixFindingLinkage | null = null;
+  try {
+    linkage = await linkFixPrToFindings({
+      owner,
+      repo,
+      prNumber: createdPR.number,
+      prUrl: createdPR.html_url,
+      branch: newBranchName,
+      baseBranch: targetBranch,
+      title: prTitle,
+      identities: applied,
+    });
+  } catch (err) {
+    logger.warn({ err: (err as Error).message }, "fix PR finding linkage failed (PR already created)");
+  }
 
   return {
     prUrl: createdPR.html_url,
@@ -844,6 +1198,11 @@ export async function applyFixesAndCreatePR(input: ApplyFixInput): Promise<Apply
     modifiedFiles: modifiedFilesCount,
     appliedIssues,
     skipped,
+    partial: skipped.length > 0 || verification.status === "partial",
+    headSha,
+    targetBranchProtection: protection,
+    verification,
+    findingsLinked: linkage ? linkage.linked : null,
   };
 }
 
@@ -857,6 +1216,8 @@ export interface ApplyContentsInput {
   title?: string;
   /** PR description composed in the review UI; falls back to a stats summary. */
   description?: string;
+  /** The commit the audit ran against — enables M7 stale-head detection. */
+  auditedCommitSha?: string | null;
   gh: GitHubClient;
 }
 
@@ -875,15 +1236,22 @@ export async function applyEditedContentsAndCreatePR(input: ApplyContentsInput):
   }
 
   const baseSha = await checkBranchExists(owner, repo, targetBranch, gh);
+  const headSha = headShaInfo(baseSha, input.auditedCommitSha);
+  const protection = await describeBranchProtection(owner, repo, targetBranch, gh);
 
   // Branch is named AFTER the PR title so it is identifiable at a glance
   // (`auditpilot-fix-<slug(title)>` instead of `auditpilot-fix-<timestamp>`).
   const prTitle = title?.trim() || "AuditPilot: Apply reviewed code fixes";
   const newBranchName = await uniqueFixBranchName(owner, repo, prTitle, gh);
-  await gh.post(`/repos/${owner}/${repo}/git/refs`, {
-    ref: `refs/heads/${newBranchName}`,
-    sha: baseSha,
-  });
+  try {
+    await gh.post(`/repos/${owner}/${repo}/git/refs`, {
+      ref: `refs/heads/${newBranchName}`,
+      sha: baseSha,
+    });
+  } catch (err) {
+    if (isForbiddenWrite(err)) throw deniedByProtection(err, `create the fix branch "${newBranchName}"`);
+    throw err;
+  }
 
   const skipped: Array<{ file: string; reason: string }> = [];
   let committed = 0;
@@ -900,6 +1268,7 @@ export async function applyEditedContentsAndCreatePR(input: ApplyContentsInput):
       });
       committed++;
     } catch (err) {
+      if (isForbiddenWrite(err)) throw deniedByProtection(err, `commit "${filePath}" to "${newBranchName}"`);
       skipped.push({ file: filePath, reason: `commit failed: ${(err as Error).message}` });
     }
   }
@@ -911,24 +1280,38 @@ export async function applyEditedContentsAndCreatePR(input: ApplyContentsInput):
     );
   }
 
+  // M7: user-authored full-file content has no old→new anchor to re-check —
+  // the honest verification answer is "manual", never a fabricated pass.
+  const verification = summarizeVerification([]);
+
   const stats = [
     `**Updated:** ${committed} file(s)`,
     ...(skipped.length
       ? ["", `**Skipped (${skipped.length}):**`, ...skipped.slice(0, 15).map(s => `- \`${s.file}\` — ${s.reason}`)]
       : []),
+    "",
+    "**Verification:** reviewed by you before commit — no automated re-check runs on free-form edits.",
+    ...(headSha.stale ? [`⚠ The branch moved since the audit (\`${input.auditedCommitSha}\` → \`${headSha.current}\`).`] : []),
+    ...(protection === "protected" ? [`ℹ Target branch \`${targetBranch}\` is protected — merge requires review, as intended.`] : []),
   ];
-  const createdPR = await gh.post<{ html_url: string; number: number }>(`/repos/${owner}/${repo}/pulls`, {
-    title: prTitle,
-    body: [
-      description?.trim() || "This PR applies code fixes reviewed and edited in AuditPilot.",
-      "",
-      "---",
-      "",
-      ...stats,
-    ].join("\n"),
-    head: newBranchName,
-    base: targetBranch,
-  });
+  let createdPR: { html_url: string; number: number };
+  try {
+    createdPR = await gh.post<{ html_url: string; number: number }>(`/repos/${owner}/${repo}/pulls`, {
+      title: prTitle,
+      body: [
+        description?.trim() || "This PR applies code fixes reviewed and edited in AuditPilot.",
+        "",
+        "---",
+        "",
+        ...stats,
+      ].join("\n"),
+      head: newBranchName,
+      base: targetBranch,
+    });
+  } catch (err) {
+    if (isForbiddenWrite(err)) throw deniedByProtection(err, "open the pull request");
+    throw err;
+  }
 
   return {
     prUrl: createdPR.html_url,
@@ -937,5 +1320,10 @@ export async function applyEditedContentsAndCreatePR(input: ApplyContentsInput):
     modifiedFiles: committed,
     appliedIssues: committed,
     skipped,
+    partial: skipped.length > 0,
+    headSha,
+    targetBranchProtection: protection,
+    verification,
+    findingsLinked: null,
   };
 }

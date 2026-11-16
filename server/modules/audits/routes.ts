@@ -162,6 +162,8 @@ auditsRouter.get("/audits/:id/fix-preview", requireAuth, async (req, res) => {
       auditId: String(audit._id),
       targetBranch,
       items: (audit.items ?? []) as unknown as Array<Record<string, unknown>>,
+      // M7 stale-head detection: compare the audited commit to the live head.
+      auditedCommitSha: (audit as { commitSha?: string | null }).commitSha ?? null,
       gh: githubClientFromToken(tokenOf(req)),
     });
     return res.json(preview);
@@ -173,11 +175,12 @@ auditsRouter.get("/audits/:id/fix-preview", requireAuth, async (req, res) => {
 auditsRouter.post("/repos/:owner/:repo/fix-contents", requireAuth, async (req: Request, res: Response) => {
   const owner = String(req.params.owner);
   const repo = String(req.params.repo);
-  const { files, targetBranch, title, description } = (req.body ?? {}) as {
+  const { files, targetBranch, title, description, auditId } = (req.body ?? {}) as {
     files?: Record<string, string>;
     targetBranch?: string;
     title?: string;
     description?: string;
+    auditId?: string;
   };
   const gh = githubClientFromToken(tokenOf(req));
 
@@ -187,6 +190,16 @@ auditsRouter.post("/repos/:owner/:repo/fix-contents", requireAuth, async (req: R
     }
     const blocked = await rejectBitbucketFix(owner, repo, res);
     if (blocked) return blocked;
+
+    // M7 stale-head detection (same ownership-guarded baseline as /fix).
+    let auditedCommitSha: string | null | undefined;
+    if (typeof auditId === "string" && auditId) {
+      const audit = await Audit.findOne({ _id: auditId, userId: req.user!._id })
+        .select("commitSha")
+        .lean();
+      auditedCommitSha = (audit as { commitSha?: string | null } | null)?.commitSha ?? null;
+    }
+
     const result = await applyEditedContentsAndCreatePR({
       owner,
       repo,
@@ -194,6 +207,7 @@ auditsRouter.post("/repos/:owner/:repo/fix-contents", requireAuth, async (req: R
       files,
       title: typeof title === "string" && title.trim() ? title : undefined,
       description: typeof description === "string" && description.trim() ? description : undefined,
+      auditedCommitSha,
       gh,
     });
     recordAuditLog(req, {
@@ -302,11 +316,12 @@ auditsRouter.delete("/audit-items/:id", requireAuth, async (req, res) => {
 auditsRouter.post("/repos/:owner/:repo/fix", requireAuth, async (req: Request, res: Response) => {
   const owner = String(req.params.owner);
   const repo = String(req.params.repo);
-  const { issues, targetBranch, title, description } = (req.body ?? {}) as {
+  const { issues, targetBranch, title, description, auditId } = (req.body ?? {}) as {
     issues?: unknown[];
     targetBranch?: string;
     title?: string;
     description?: string;
+    auditId?: string;
   };
   const gh = githubClientFromToken(tokenOf(req));
 
@@ -316,6 +331,18 @@ auditsRouter.post("/repos/:owner/:repo/fix", requireAuth, async (req: Request, r
     }
     const blocked = await rejectBitbucketFix(owner, repo, res);
     if (blocked) return blocked;
+
+    // M7 stale-head detection: when the caller names the audit, its persisted
+    // commitSha becomes the staleness baseline. Ownership is enforced here —
+    // a foreign audit id degrades to "no baseline" rather than leaking data.
+    let auditedCommitSha: string | null | undefined;
+    if (typeof auditId === "string" && auditId) {
+      const audit = await Audit.findOne({ _id: auditId, userId: req.user!._id })
+        .select("commitSha")
+        .lean();
+      auditedCommitSha = (audit as { commitSha?: string | null } | null)?.commitSha ?? null;
+    }
+
     const result = await applyFixesAndCreatePR({
       owner,
       repo,
@@ -323,6 +350,7 @@ auditsRouter.post("/repos/:owner/:repo/fix", requireAuth, async (req: Request, r
       issues: issues as never[],
       title: typeof title === "string" && title.trim() ? title : undefined,
       description: typeof description === "string" && description.trim() ? description : undefined,
+      auditedCommitSha,
       gh,
     });
     recordAuditLog(req, {

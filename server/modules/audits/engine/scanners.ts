@@ -304,6 +304,17 @@ export function heuristicFindings(entries: Array<{ path: string; type: "file" | 
 // Shared runner for content rules (stages 5–6)
 // ---------------------------------------------------------------------------
 
+/**
+ * M7 verification: resolve a rule id (`secret.*` / `static.*`) back to its
+ * pattern so fix application can re-check the patched file. Content rules are
+ * the only re-verifiable kind — `osv.*` and `heuristics.*` findings return null
+ * (their fix correctness cannot be asserted from file text alone).
+ */
+export function contentRuleById(id: string): ContentRule | null {
+  if (!id.startsWith("secret.") && !id.startsWith("static.")) return null;
+  return [...SECRET_RULES, ...STATIC_RULES].find(rule => rule.id === id) ?? null;
+}
+
 export function runContentRules(
   file: ScanFile,
   rules: ContentRule[],
