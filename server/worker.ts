@@ -5,7 +5,12 @@ import { httpServerHandler } from "cloudflare:node";
 import { app, registerTerminalHandlers } from "./app";
 
 // DIAGNOSTIC: surface uncaught async rejections in the Workers runtime.
-globalThis.addEventListener("unhandledrejection", (event) => {
+(globalThis as unknown as {
+  addEventListener(
+    type: "unhandledrejection",
+    listener: (event: { reason: unknown; preventDefault(): void }) => void,
+  ): void;
+}).addEventListener("unhandledrejection", (event) => {
   console.error("UNHANDLED REJECTION:", event.reason);
   event.preventDefault();
 });

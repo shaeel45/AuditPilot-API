@@ -4,12 +4,6 @@ import jwt from "jsonwebtoken";
 import { User, type UserDocument } from "../../models/User";
 import { usageForSanitizedUser } from "../usage/service";
 
-/**
- * Resolves the decrypted GitHub token for a user WITHOUT a request object
- * (job workers / scripts). Transparently falls back to the legacy plaintext
- * field until that user's first authenticated migration runs.
- * Returns null when the user has no token on record.
- */
 export async function githubTokenForUser(userId: string | unknown): Promise<string | null> {
   const user = (await User.findById(String(userId), null, {
     select: "+accessToken +accessTokenEncrypted",
@@ -45,13 +39,36 @@ export interface OAuthTokenResponse {
 }
 
 export function githubOAuthUrl(redirectUri: string, state: string): string {
-  return `https://github.com/login/oauth/authorize?client_id=${process.env.GITHUB_CLIENT_ID}&redirect_uri=${encodeURIComponent(redirectUri)}&scope=repo%20read:user&state=${encodeURIComponent(state)}`;
+  return `https://github.com/login/oauth/authorize?client_id=${ENV.GITHUB_CLIENT_ID}&redirect_uri=${encodeURIComponent(redirectUri)}&scope=repo%20read:user&state=${encodeURIComponent(state)}`;
 }
 
-export async function exchangeOAuthCode(code: string,redirectUri: string ): Promise<string> {
+export async function exchangeOAuthCode(
+  code: string,
+  redirectUri: string,
+  env?: Record<string, string>
+): Promise<string> {
   if (code === "mockcode") return "mock-token";
+
+  // Safely resolve variables from passed env, ENV config, or process.env
+  const clientId =
+    env?.GITHUB_CLIENT_ID ||
+    (typeof ENV !== "undefined" ? ENV?.GITHUB_CLIENT_ID : undefined) ||
+    (typeof process !== "undefined" ? process.env?.GITHUB_CLIENT_ID : undefined);
+
+  const clientSecret =
+    env?.GITHUB_CLIENT_SECRET ||
+    (typeof ENV !== "undefined" ? ENV?.GITHUB_CLIENT_SECRET : undefined) ||
+    (typeof process !== "undefined" ? process.env?.GITHUB_CLIENT_SECRET : undefined);
+
+  if (!clientId || !clientSecret) {
+    throw new Error(
+      `GitHub credentials missing: GITHUB_CLIENT_ID or GITHUB_CLIENT_SECRET is undefined. Check your Cloudflare Worker bindings or env file.`
+    );
+  }
+
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 3000);
+  const timeoutId = setTimeout(() => controller.abort(), 5000);
+
   try {
     const res = await fetch("https://github.com/login/oauth/access_token", {
       method: "POST",
@@ -61,24 +78,25 @@ export async function exchangeOAuthCode(code: string,redirectUri: string ): Prom
         "User-Agent": "AuditPilot-API",
       },
       body: JSON.stringify({
-        client_id: process.env.GITHUB_CLIENT_ID,
-        client_secret: process.env.GITHUB_CLIENT_SECRET,
+        client_id: clientId,
+        client_secret: clientSecret,
         code,
         redirect_uri: redirectUri,
       }),
       signal: controller.signal,
     });
     clearTimeout(timeoutId);
+
     const data = (await res.json()) as OAuthTokenResponse;
     if (!res.ok || !data.access_token) {
       throw new Error(
         data.error_description ||
         data.error ||
-        `GitHub token exchange failed: ${res.status}`,
+        `GitHub token exchange failed with status ${res.status}`
       );
     }
     return data.access_token;
-  } catch (err) {
+  } catch (err: any) {
     clearTimeout(timeoutId);
     if (err.name === "AbortError") {
       throw new Error("GitHub token exchange timed out");
@@ -89,11 +107,11 @@ export async function exchangeOAuthCode(code: string,redirectUri: string ): Prom
 
 export async function fetchGitHubProfile(token: string): Promise<GitHubProfile> {
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 3000);
+  const timeoutId = setTimeout(() => controller.abort(), 5000);
   try {
     const res = await fetch("https://api.github.com/user", {
       headers: {
-        Authorization: `token ${token}`,
+        Authorization: `Bearer ${token}`,
         Accept: "application/vnd.github.v3+json",
         "User-Agent": "AuditPilot-API",
       },
@@ -105,7 +123,7 @@ export async function fetchGitHubProfile(token: string): Promise<GitHubProfile> 
       throw new Error("Failed to verify GitHub profile");
     }
     return profile;
-  } catch (err) {
+  } catch (err: any) {
     clearTimeout(timeoutId);
     if (err.name === "AbortError") {
       throw new Error("GitHub profile fetch timed out");
@@ -114,7 +132,6 @@ export async function fetchGitHubProfile(token: string): Promise<GitHubProfile> 
   }
 }
 
-/** Upsert the user keyed by githubId; the token is stored ENCRYPTED. */
 export async function syncUser(profile: GitHubProfile, rawToken: string): Promise<UserDocument> {
   console.info("[SYNC USER] 1. start");
   let encryptedToken: string;
@@ -148,11 +165,6 @@ export function createSessionToken(user: UserDocument): string {
   return jwt.sign({ userId: user._id }, ENV.JWT_SECRET as string, { expiresIn: "7d" });
 }
 
-/**
- * Fields safe to send to clients. Token fields are NEVER included.
- * Usage counts come from the monthly usage LEDGER under the legacy field
- * names (auditsUsed / pullRequestsUsed) so the client contract is unchanged.
- */
 export async function sanitizeUser(user: UserDocument | Record<string, unknown>) {
   const usage = await usageForSanitizedUser(String(user._id));
   return {

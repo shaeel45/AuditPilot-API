@@ -19,7 +19,7 @@ export function ai(): OpenAI {
       apiKey: ENV.AI_INTEGRATIONS_OPENAI_API_KEY,
       baseURL: ENV.AI_INTEGRATIONS_OPENAI_BASE_URL.replace(/\/$/, ""),
       defaultHeaders: {
-        "HTTP-Referer": "https://auditpilots.netlify.app",
+        "HTTP-Referer": "https://auditpilot.beingshaeel.workers.dev",
         "X-Title": "AuditsPilot",
       },
     });

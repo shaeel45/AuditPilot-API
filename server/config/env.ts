@@ -76,7 +76,7 @@ const envSchema = z.object({
   // AI (OpenAI-compatible endpoint, OpenRouter by default)
   AI_INTEGRATIONS_OPENAI_API_KEY: pre(z.string().min(1).optional()),
   AI_INTEGRATIONS_OPENAI_BASE_URL: pre(
-    z.string().url().default("https://openrouter.ai/api/v1"),
+    z.string().url().default("https://generativelanguage.googleapis.com/v1beta/openai/"),
   ),
   AI_MODEL_TRIAGE: pre(z.string().min(1).optional()),
   AI_MODEL_DEEP: pre(z.string().min(1).optional()),

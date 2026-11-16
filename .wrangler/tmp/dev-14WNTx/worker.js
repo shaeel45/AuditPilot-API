@@ -100515,7 +100515,7 @@ var envSchema = external_exports.object({
   // AI (OpenAI-compatible endpoint, OpenRouter by default)
   AI_INTEGRATIONS_OPENAI_API_KEY: pre(external_exports.string().min(1).optional()),
   AI_INTEGRATIONS_OPENAI_BASE_URL: pre(
-    external_exports.string().url().default("https://openrouter.ai/api/v1")
+    external_exports.string().url().default("https://generativelanguage.googleapis.com/v1beta/openai/")
   ),
   AI_MODEL_TRIAGE: pre(external_exports.string().min(1).optional()),
   AI_MODEL_DEEP: pre(external_exports.string().min(1).optional()),
@@ -109747,7 +109747,7 @@ function ai() {
       apiKey: ENV.AI_INTEGRATIONS_OPENAI_API_KEY,
       baseURL: ENV.AI_INTEGRATIONS_OPENAI_BASE_URL.replace(/\/$/, ""),
       defaultHeaders: {
-        "HTTP-Referer": "https://auditpilots.netlify.app",
+        "HTTP-Referer": "https://auditpilot.beingshaeel.workers.dev",
         "X-Title": "AuditsPilot"
       }
     });

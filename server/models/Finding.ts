@@ -52,6 +52,9 @@ export interface FindingDocument extends Document {
   regressionCount: number;
   relatedPullRequests: Types.ObjectId[];
   relatedCommits: string[];
+  /** M8: the workspace member this finding is assigned to (null = unassigned). */
+  assignedTo?: Types.ObjectId | null;
+  assignedAt?: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -88,6 +91,8 @@ const findingSchema: Schema<FindingDocument> = new mongoose.Schema(
     regressionCount: { type: Number, default: 0 },
     relatedPullRequests: { type: [mongoose.Schema.Types.ObjectId], default: [] },
     relatedCommits: { type: [String], default: [] },
+    assignedTo: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+    assignedAt: { type: Date, default: null },
   },
   { timestamps: true },
 );

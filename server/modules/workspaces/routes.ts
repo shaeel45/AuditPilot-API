@@ -8,9 +8,14 @@ import { Repository, type RepositoryDocument } from "../../models/Repository";
 import { PullRequest, type PullRequestState } from "../../models/PullRequest";
 import { paramOf } from "../../lib/params";
 import { type WorkspaceRole } from "../../models/WorkspaceMember";
+import { User } from "../../models/User";
+import { WorkspaceInvite, type WorkspaceInviteDocument } from "../../models/WorkspaceInvite";
 import type { ScmRepository } from "../../integrations/source-control/types";
 import { providerForWorkspace } from "./provider-resolution";
 import { syncRepositoryRecord, syncRepositoryPullRequests } from "./sync";
+import { createInvite, listInvites, revokeInvite } from "./invites";
+import { listWorkspaceActivity, recordWorkspaceActivity } from "./activity";
+import { createNotification } from "../notifications/service";
 
 /** Express 5 params can be string|string[] — normalize to a plain string. */
 const wsId = (req: Request) => paramOf(req, "workspaceId");
@@ -148,7 +153,17 @@ workspacesRouter.get(
   resolveWorkspaceMember,
   async (req: Request, res: Response) => {
     const members = await listMembers(wsId(req));
-    return res.json({ members: members.map(memberJson) });
+    const users = await User.find({ _id: { $in: members.map(m => m.userId) } })
+      .select("username avatarUrl")
+      .lean();
+    const userById = new Map(users.map(u => [String(u._id), u as unknown as { username: string; avatarUrl?: string | null }]));
+    return res.json({
+      members: members.map(m => ({
+        ...memberJson(m),
+        username: userById.get(String(m.userId))?.username ?? null,
+        avatarUrl: userById.get(String(m.userId))?.avatarUrl ?? null,
+      })),
+    });
   },
 );
 
@@ -170,6 +185,14 @@ workspacesRouter.post(
       targetUserId: body.userId,
       role: body.role as WorkspaceRole,
     });
+    recordWorkspaceActivity({
+      workspaceId: wsId(req),
+      actorUserId: String(req.user!._id),
+      action: "member.added",
+      targetType: "member",
+      targetId: String(member.userId),
+      meta: { role: member.role },
+    });
     return res.status(201).json({ member: memberJson(member) });
   },
 );
@@ -188,6 +211,14 @@ workspacesRouter.patch(
       targetUserId: memberId(req),
       role: body.role as WorkspaceRole,
     });
+    recordWorkspaceActivity({
+      workspaceId: wsId(req),
+      actorUserId: String(req.user!._id),
+      action: "member.role_changed",
+      targetType: "member",
+      targetId: String(member.userId),
+      meta: { role: member.role },
+    });
     return res.json({ member: memberJson(member) });
   },
 );
@@ -202,7 +233,109 @@ workspacesRouter.delete(
       workspaceId: wsId(req),
       targetUserId: memberId(req),
     });
+    recordWorkspaceActivity({
+      workspaceId: wsId(req),
+      actorUserId: String(req.user!._id),
+      action: "member.removed",
+      targetType: "member",
+      targetId: memberId(req),
+      meta: {},
+    });
     return res.status(204).send();
+  },
+);
+
+// ---------------------------------------------------------------------------
+// Invitations (M8) — workspace-scoped admin surface
+// ---------------------------------------------------------------------------
+
+function inviteJson(invite: WorkspaceInviteDocument) {
+  return {
+    id: String(invite._id),
+    email: invite.email,
+    role: invite.role,
+    status: invite.status,
+    invitedAt: invite.invitedAt,
+    expiresAt: invite.expiresAt,
+    acceptedAt: invite.acceptedAt ?? null,
+  };
+}
+
+workspacesRouter.get(
+  "/workspaces/:workspaceId/invites",
+  requireAuth,
+  resolveWorkspaceMember,
+  requireRole("admin"),
+  async (req: Request, res: Response) => {
+    const invites = await listInvites(wsId(req));
+    return res.json({ invites: invites.map(inviteJson) });
+  },
+);
+
+workspacesRouter.post(
+  "/workspaces/:workspaceId/invites",
+  requireAuth,
+  resolveWorkspaceMember,
+  requireRole("admin"),
+  async (req: Request, res: Response) => {
+    const body = parseBody(
+      z.object({
+        email: z.string().trim().min(3).max(200),
+        role: z.enum(["admin", "developer", "viewer"]),
+      }),
+      req.body,
+    );
+    const invite = await createInvite({
+      workspaceId: wsId(req),
+      email: body.email,
+      role: body.role as WorkspaceRole,
+      invitedByUserId: String(req.user!._id),
+    });
+    recordWorkspaceActivity({
+      workspaceId: wsId(req),
+      actorUserId: String(req.user!._id),
+      action: "invite.created",
+      targetType: "invite",
+      targetId: String(invite._id),
+      meta: { email: invite.email, role: invite.role },
+    });
+    return res.status(201).json({ invite: inviteJson(invite) });
+  },
+);
+
+workspacesRouter.delete(
+  "/workspaces/:workspaceId/invites/:inviteId",
+  requireAuth,
+  resolveWorkspaceMember,
+  requireRole("admin"),
+  async (req: Request, res: Response) => {
+    await revokeInvite(wsId(req), paramOf(req, "inviteId"));
+    recordWorkspaceActivity({
+      workspaceId: wsId(req),
+      actorUserId: String(req.user!._id),
+      action: "invite.revoked",
+      targetType: "invite",
+      targetId: paramOf(req, "inviteId"),
+      meta: {},
+    });
+    return res.status(204).send();
+  },
+);
+
+// ---------------------------------------------------------------------------
+// Activity feed (M8) — viewer+ readable
+// ---------------------------------------------------------------------------
+
+workspacesRouter.get(
+  "/workspaces/:workspaceId/activity",
+  requireAuth,
+  resolveWorkspaceMember,
+  async (req: Request, res: Response) => {
+    const page = Number(req.query.page ?? 1);
+    if (!Number.isInteger(page) || page < 1 || page > 1000) {
+      throw AppError.badRequest("Invalid page");
+    }
+    return res.json(await listWorkspaceActivity({ workspaceId: wsId(req), page }));
   },
 );
 
@@ -494,7 +627,49 @@ workspacesRouter.get(
   },
 );
 
-/** Global PR inbox for the workspace — deduped across repositories via the mirror. */
+// ---------------------------------------------------------------------------
+// Public invitation surface (M8): preview needs no auth (token knowledge is
+// the claim); accept requires an authenticated user whose account email
+// matches the invited address.
+// ---------------------------------------------------------------------------
+
+export const invitesRouter = Router();
+
+const tokenParam = (req: Request) => String(req.params.token ?? "");
+
+invitesRouter.get("/invites/:token", async (req: Request, res: Response) => {
+  return res.json({ invite: await previewInvite(tokenParam(req)) });
+});
+
+invitesRouter.post("/invites/:token/accept", requireAuth, async (req: Request, res: Response) => {
+  const user = req.user!;
+  const result = await acceptInvite({
+    token: tokenParam(req),
+    user: { _id: user._id, email: user.email },
+  });
+  const workspace = await Workspace.findById(result.invite.workspaceId).select("name type");
+  recordWorkspaceActivity({
+    workspaceId: String(result.invite.workspaceId),
+    actorUserId: String(user._id),
+    action: result.reactivated ? "member.rejoined" : "member.joined",
+    targetType: "member",
+    targetId: result.membership.id,
+    meta: { role: result.membership.role },
+  });
+  createNotification({
+    userId: String(result.invite.invitedBy),
+    workspaceId: String(result.invite.workspaceId),
+    type: "invite.accepted",
+    title: `${user.username} accepted your invitation`,
+    body: `They joined${workspace?.name ? ` ${workspace.name}` : ""} as ${result.membership.role}.`,
+    meta: { workspaceId: String(result.invite.workspaceId) },
+  });
+  return res.json({
+    workspace: { id: String(result.invite.workspaceId), name: workspace?.name ?? null },
+    role: result.membership.role,
+  });
+});
+
 workspacesRouter.get(
   "/workspaces/:workspaceId/pulls",
   requireAuth,

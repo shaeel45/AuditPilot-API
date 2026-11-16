@@ -41,7 +41,10 @@ reposRouter.get("/repos/:owner/:repo/branches", requireAuth, async (req: Request
       branches.push({ name: branch.name, commitSha: branch.commitSha, isDefault: branch.isDefault });
       if (branches.length >= 100) break;
     }
-    return res.json(branches);
+    return res.json({
+        branches,
+        length: branches.length
+      });
   } catch (error) {
     if (error instanceof AppError) {
       return res.status(error.status).json({ message: error.message });
