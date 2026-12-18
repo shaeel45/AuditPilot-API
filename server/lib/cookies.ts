@@ -6,10 +6,11 @@ import { ENV, isProd } from "../config/env";
  * state cookie). Single source of truth so a split deployment (frontend on
  * a different SITE than the API) only changes one env var:
  *
- * - COOKIE_SAMESITE="lax" (default): same-site/proxied single-origin or
- *   shared parent-domain deployments.
- * - COOKIE_SAMESITE="none": API on api.example.com, UI on app.example.com.
- *   Browsers only honor SameSite=none with Secure, so `secure` is forced on.
+ * - COOKIE_SAMESITE="lax" (default): same-site deployments, including HTTPS
+ *   sibling subdomains such as app.example.com and api.example.com. Different
+ *   origins do not necessarily mean different sites.
+ * - COOKIE_SAMESITE="none": genuinely cross-site frontend/API deployments.
+ *   Browsers require Secure with SameSite=none, so `secure` is forced on.
  */
 export function cookieOptions(): CookieOptions {
   return {
