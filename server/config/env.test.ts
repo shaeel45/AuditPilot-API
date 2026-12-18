@@ -57,6 +57,186 @@ describe("parseEnv", () => {
     expect(r.warnings.some(w => w.field === "JWT_SECRET")).toBe(false);
   });
 
+  it("requires explicit OAuth URLs in production when GitHub OAuth is configured", () => {
+    const r = parseEnv({
+      ...base,
+      NODE_ENV: "production",
+      JWT_SECRET: "s".repeat(48),
+      ENCRYPTION_KEY: "a".repeat(64),
+      GITHUB_CLIENT_ID: "github-client-id",
+      GITHUB_CLIENT_SECRET: "github-client-secret",
+    });
+
+    expect(r.ok).toBe(false);
+
+    const paths = r.errors!.issues.map(issue => issue.path.join("."));
+    expect(paths).toContain("GITHUB_REDIRECT_URI");
+    expect(paths).toContain("APP_URL");
+  });
+
+  it("accepts explicit HTTPS OAuth URLs in production", () => {
+    const r = parseEnv({
+      ...base,
+      NODE_ENV: "production",
+      JWT_SECRET: "s".repeat(48),
+      ENCRYPTION_KEY: "a".repeat(64),
+      GITHUB_CLIENT_ID: "github-client-id",
+      GITHUB_CLIENT_SECRET: "github-client-secret",
+      GITHUB_REDIRECT_URI: "https://api.example.com/api/auth/github/callback",
+      APP_URL: "https://app.example.com",
+    });
+
+    expect(r.ok).toBe(true);
+  });
+
+  it("rejects an HTTP GitHub callback URL in production", () => {
+    const r = parseEnv({
+      ...base,
+      NODE_ENV: "production",
+      JWT_SECRET: "s".repeat(48),
+      ENCRYPTION_KEY: "a".repeat(64),
+      GITHUB_CLIENT_ID: "github-client-id",
+      GITHUB_CLIENT_SECRET: "github-client-secret",
+      GITHUB_REDIRECT_URI: "http://api.example.com/api/auth/github/callback",
+      APP_URL: "https://app.example.com",
+    });
+
+    expect(r.ok).toBe(false);
+    expect(r.errors!.issues).toContainEqual(
+      expect.objectContaining({
+        path: ["GITHUB_REDIRECT_URI"],
+        message: expect.stringContaining("must use HTTPS"),
+      }),
+    );
+  });
+
+  it("rejects an HTTP frontend URL in production", () => {
+    const r = parseEnv({
+      ...base,
+      NODE_ENV: "production",
+      JWT_SECRET: "s".repeat(48),
+      ENCRYPTION_KEY: "a".repeat(64),
+      GITHUB_CLIENT_ID: "github-client-id",
+      GITHUB_CLIENT_SECRET: "github-client-secret",
+      GITHUB_REDIRECT_URI: "https://api.example.com/api/auth/github/callback",
+      APP_URL: "http://app.example.com",
+    });
+
+    expect(r.ok).toBe(false);
+    expect(r.errors!.issues).toContainEqual(
+      expect.objectContaining({
+        path: ["APP_URL"],
+        message: expect.stringContaining("must use HTTPS"),
+      }),
+    );
+  });
+
+  it("continues to accept HTTP OAuth URLs in development", () => {
+    const r = parseEnv({
+      ...base,
+      GITHUB_CLIENT_ID: "github-client-id",
+      GITHUB_CLIENT_SECRET: "github-client-secret",
+      GITHUB_REDIRECT_URI: "http://localhost:5002/api/auth/github/callback",
+      APP_URL: "http://localhost:5000",
+    });
+
+    expect(r.ok).toBe(true);
+  });
+
+  it("does not enforce HTTPS for legacy OAuth URLs in GitHub App mode", () => {
+    const r = parseEnv({
+      ...base,
+      NODE_ENV: "production",
+      JWT_SECRET: "s".repeat(48),
+      ENCRYPTION_KEY: "a".repeat(64),
+      GITHUB_AUTH_MODE: "app",
+      GITHUB_CLIENT_ID: "legacy-client-id",
+      GITHUB_CLIENT_SECRET: "legacy-client-secret",
+      GITHUB_REDIRECT_URI: "http://api.example.com/api/auth/github/callback",
+      APP_URL: "http://app.example.com",
+    });
+
+    expect(r.ok).toBe(true);
+  });
+
+  it("accepts GitHub OAuth when both credentials are present", () => {
+    const r = parseEnv({
+      ...base,
+      GITHUB_CLIENT_ID: "github-client-id",
+      GITHUB_CLIENT_SECRET: "github-client-secret",
+    });
+
+    expect(r.ok).toBe(true);
+  });
+
+  it("requires the client secret when only the client ID is present", () => {
+    const r = parseEnv({
+      ...base,
+      GITHUB_CLIENT_ID: "github-client-id",
+    });
+
+    expect(r.ok).toBe(false);
+    expect(r.errors!.issues).toContainEqual(
+      expect.objectContaining({
+        path: ["GITHUB_CLIENT_SECRET"],
+        message: expect.stringContaining("required"),
+      }),
+    );
+  });
+
+  it("requires the client ID when only the client secret is present", () => {
+    const r = parseEnv({
+      ...base,
+      GITHUB_CLIENT_SECRET: "github-client-secret",
+    });
+
+    expect(r.ok).toBe(false);
+    expect(r.errors!.issues).toContainEqual(
+      expect.objectContaining({
+        path: ["GITHUB_CLIENT_ID"],
+        message: expect.stringContaining("required"),
+      }),
+    );
+  });
+
+  it("does not require GitHub OAuth credentials when neither is present", () => {
+    const r = parseEnv(base);
+
+    expect(r.ok).toBe(true);
+  });
+
+  it("does not require legacy credentials in GitHub App mode", () => {
+    const r = parseEnv({
+      ...base,
+      GITHUB_AUTH_MODE: "app",
+    });
+
+    expect(r.ok).toBe(true);
+  });
+
+  it("does not require legacy OAuth URLs when GitHub OAuth is not configured", () => {
+    const r = parseEnv({
+      ...base,
+      NODE_ENV: "production",
+      JWT_SECRET: "s".repeat(48),
+      ENCRYPTION_KEY: "a".repeat(64),
+    });
+
+    expect(r.ok).toBe(true);
+  });
+
+  it("does not require legacy OAuth URLs in GitHub App mode", () => {
+    const r = parseEnv({
+      ...base,
+      NODE_ENV: "production",
+      JWT_SECRET: "s".repeat(48),
+      ENCRYPTION_KEY: "a".repeat(64),
+      GITHUB_AUTH_MODE: "app",
+    });
+
+    expect(r.ok).toBe(true);
+  });
+
   it("warns (not fails) on missing JWT_SECRET in development", () => {
     const r = parseEnv(base);
     expect(r.ok).toBe(true);

@@ -19,18 +19,54 @@ import {
 
 const GH_STATE_COOKIE = "gh_oauth_state";
 
+export function getGitHubRedirectUri(req: Request): string {
+  if (ENV.GITHUB_REDIRECT_URI) {
+    return ENV.GITHUB_REDIRECT_URI;
+  }
+
+  if (!isDev) {
+    throw new Error(
+      "GITHUB_REDIRECT_URI must be configured outside development.",
+    );
+  }
+
+  return `${req.protocol}://${req.get("host")}/api/auth/github/callback`;
+}
+
+export function getGitHubFrontendRedirectUri(): string {
+  if (ENV.APP_URL) {
+    return new URL("/app", ENV.APP_URL).toString();
+  }
+
+  const localFrontend = "http://localhost:5000";
+  if (isDev && CLIENT_ORIGINS.includes(localFrontend)) {
+    return new URL("/app", localFrontend).toString();
+  }
+
+  throw new Error(
+    "APP_URL must be configured, or localhost:5000 must be allowlisted in development.",
+  );
+}
+
 export const authRouter = Router();
 
 authRouter.get("/auth/github", (req: Request, res: Response) => {
-  // FIX 1: process.env -> ENV object
   const clientId = ENV.GITHUB_CLIENT_ID;
   if (!clientId) {
-    return res.status(500).json({ message: "GITHUB_CLIENT_ID is not configured" });
+    logger.error("github oauth authorization unavailable");
+    return res.status(500).json({ message: "GitHub sign-in is unavailable." });
   }
 
-  // FIX 2: process.env -> ENV object
-  const redirectUri =
-    ENV.GITHUB_REDIRECT_URI || `${req.protocol}://${req.get("host")}/api/auth/github/callback`;
+  let redirectUri: string;
+  try {
+    redirectUri = getGitHubRedirectUri(req);
+  } catch (err) {
+    logger.error(
+      { errorType: err instanceof Error ? err.name : "UnknownError" },
+      "github oauth authorization setup failed",
+    );
+    return res.status(500).json({ message: "GitHub sign-in is unavailable." });
+  }
 
   // OAuth state: CSRF protection; 10 min single-use cookie
   const state = randomBytes(16).toString("hex");
@@ -45,56 +81,50 @@ authRouter.get("/auth/github", (req: Request, res: Response) => {
 authRouter.get("/auth/github/callback", async (req: Request, res: Response) => {
   const { code, state } = req.query;
 
-  // 1. Verify state cookie vs param (CSRF)
-  const cookieState = (req.cookies?.[GH_STATE_COOKIE] as string) || "";
-  const paramState = typeof state === "string" ? state : "";
-  logger.info(
-    {
-      hasCookieHeader: Boolean(req.headers.cookie),
-      hasParsedCookie: Boolean(req.cookies),
-      hasStateCookie: Boolean(cookieState),
-      hasQueryState: Boolean(paramState),
-      cookieStateLength: cookieState.length,
-      queryStateLength: paramState.length,
-      stateMatches: Boolean(
-        paramState && cookieState && safeEqual(paramState, cookieState)
-      ),
-    },
-    "github oauth state diagnostics"
-  );
+  if (typeof code !== "string" || code.trim().length === 0) {
+    return res.status(400).json({ message: "A valid OAuth code is required." });
+  }
+  if (typeof state !== "string" || state.trim().length === 0) {
+    return res.status(400).json({ message: "A valid OAuth state is required." });
+  }
 
-  if (!paramState || !cookieState || !safeEqual(paramState, cookieState)) {
+  const cookieState = req.cookies?.[GH_STATE_COOKIE];
+  if (
+    typeof cookieState !== "string" ||
+    cookieState.length === 0 ||
+    !safeEqual(state, cookieState)
+  ) {
     return res.status(403).send("OAuth state validation failed. Please restart sign-in.");
   }
+
+  let redirectUri: string;
+  let frontendRedirectUri: string;
+  try {
+    redirectUri = getGitHubRedirectUri(req);
+    frontendRedirectUri = getGitHubFrontendRedirectUri();
+  } catch (err) {
+    logger.error(
+      { errorType: err instanceof Error ? err.name : "UnknownError" },
+      "github oauth configuration invalid",
+    );
+    return res.status(500).json({ message: "OAuth is not configured correctly." });
+  }
+
   res.clearCookie(GH_STATE_COOKIE, cookieOptions());
 
   try {
-    // FIX 3: process.env -> ENV object
-    const redirectUri =
-      ENV.GITHUB_REDIRECT_URI || `${req.protocol}://${req.get("host")}/api/auth/github/callback`;
-
-    console.info("[GITHUB OAUTH] Stage 1: Starting token exchange");
-
-    // Pass ENV object as 3rd parameter to service function
     const rawToken = await exchangeOAuthCode(
-      String(code),
+      code,
       redirectUri,
       (req as unknown as { env?: Record<string, string> }).env || (ENV as unknown as Record<string, string>)
     );
 
-    console.info("[GITHUB OAUTH] Stage 2: Token exchange successful");
     const profile = await fetchGitHubProfile(rawToken);
-    console.info("[GITHUB OAUTH] Stage 3: GitHub profile fetched");
-
     const user = await syncUser(profile, rawToken);
-    console.info("[GITHUB OAUTH] Stage 4: MongoDB user sync successful");
 
     // JWT delivered ONLY via httpOnly cookie
     const jwtToken = createSessionToken(user);
-    console.info("[GITHUB OAUTH] Stage 5: JWT generated");
-
     setAuthCookie(res, jwtToken);
-    console.info("[GITHUB OAUTH] Stage 6: Auth cookie set");
 
     recordAuditLog(req, {
       action: "auth.login",
@@ -103,19 +133,14 @@ authRouter.get("/auth/github/callback", async (req: Request, res: Response) => {
       meta: { provider: "github" },
     });
 
-    console.info("[GITHUB OAUTH] Stage 7: Audit log submitted");
-    const localFrontend = "http://localhost:5000";
-    const frontendUrl =
-      ENV.APP_URL ||
-      (isDev && CLIENT_ORIGINS.includes(localFrontend)
-        ? localFrontend
-        : CLIENT_ORIGINS[0]);
-
-    return res.redirect(new URL("/app", frontendUrl).toString());
+    return res.redirect(frontendRedirectUri);
   } catch (err) {
-    const errorDetails = err instanceof Error ? { message: err.message, stack: err.stack } : err;
-    logger.error({ err: errorDetails }, "github auth flow failed");
-    console.error("OAUTH CALLBACK CRASH", errorDetails);
+    logger.error(
+      {
+        errorType: err instanceof Error ? err.name : "UnknownError",
+      },
+      "github auth flow failed",
+    );
     return res.status(500).json({ message: "Internal server error during auth" });
   }
 });
