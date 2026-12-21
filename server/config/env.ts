@@ -86,11 +86,10 @@ const envSchema = z.object({
     z.string().min(1).default("http://localhost:5000,http://localhost:5173"),
   ),
 
-  // Cookie SameSite policy for the auth cookies. "lax" (default) fits
-  // same-site deployments (SPA and API share a parent domain, or are
-  // proxied on one origin). "none" is required when the API serves a
-  // different SITE (api.example.com â‰  app.example.com) â€” with "none" the
-  // Secure flag is forced on (browsers reject insecure SameSite=none).
+  // Cookie SameSite policy for auth cookies. "lax" (default) fits same-site
+  // deployments, including HTTPS sibling subdomains; cross-origin does not
+  // necessarily mean cross-site. Use "none" only for genuinely cross-site
+  // contexts; browsers require Secure with SameSite=none.
   COOKIE_SAMESITE: z
     .enum(["lax", "none", "strict"])
     .default("lax"),
@@ -185,6 +184,75 @@ export function parseEnv(source: EnvSource): {
     };
   }
 
+  // Legacy GitHub OAuth requires stable callback and frontend URLs in production.
+  // Do not impose these requirements on GitHub App mode or deployments
+  // that do not configure the legacy OAuth integration.
+  const hasGitHubClientId = Boolean(env.GITHUB_CLIENT_ID);
+  const hasGitHubClientSecret = Boolean(env.GITHUB_CLIENT_SECRET);
+  const githubOAuthConfigured =
+    env.GITHUB_AUTH_MODE === "oauth" &&
+    (hasGitHubClientId || hasGitHubClientSecret);
+
+  if (githubOAuthConfigured && hasGitHubClientId !== hasGitHubClientSecret) {
+    const missingCredential = hasGitHubClientId
+      ? "GITHUB_CLIENT_SECRET"
+      : "GITHUB_CLIENT_ID";
+    return {
+      ok: false,
+      warnings,
+      errors: new z.ZodError([
+        {
+          code: "custom",
+          path: [missingCredential],
+          message: `${missingCredential} is required when GitHub OAuth is configured.`,
+        },
+      ]),
+    };
+  }
+
+  if (isProd && githubOAuthConfigured) {
+    const oauthUrlIssues: z.ZodIssue[] = [];
+
+    if (!env.GITHUB_REDIRECT_URI) {
+      oauthUrlIssues.push({
+        code: "custom",
+        path: ["GITHUB_REDIRECT_URI"],
+        message:
+          "GITHUB_REDIRECT_URI is required in production when GitHub OAuth is configured.",
+      });
+    } else if (new URL(env.GITHUB_REDIRECT_URI).protocol !== "https:") {
+      oauthUrlIssues.push({
+        code: "custom",
+        path: ["GITHUB_REDIRECT_URI"],
+        message:
+          "GITHUB_REDIRECT_URI must use HTTPS in production when GitHub OAuth is configured.",
+      });
+    }
+
+    if (!env.APP_URL) {
+      oauthUrlIssues.push({
+        code: "custom",
+        path: ["APP_URL"],
+        message:
+          "APP_URL is required in production when GitHub OAuth is configured.",
+      });
+    } else if (new URL(env.APP_URL).protocol !== "https:") {
+      oauthUrlIssues.push({
+        code: "custom",
+        path: ["APP_URL"],
+        message:
+          "APP_URL must use HTTPS in production when GitHub OAuth is configured.",
+      });
+    }
+
+    if (oauthUrlIssues.length > 0) {
+      return {
+        ok: false,
+        warnings,
+        errors: new z.ZodError(oauthUrlIssues),
+      };
+    }
+  }
   return { ok: true, env, warnings };
 }
 
